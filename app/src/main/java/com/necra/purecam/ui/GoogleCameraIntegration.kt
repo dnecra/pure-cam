@@ -61,8 +61,10 @@ fun GoogleCameraScreen(
     // Both are session state: a relaunch closes the sheet and drops any focus/exposure ring.
     var settingsOpen by remember(state.sessionGeneration) { mutableStateOf(false) }
 
-    // Tap point in preview pixels; the exposure slider is anchored next to it.
+    // Tap point in preview pixels; both the focus ring and the exposure slider are anchored to it,
+    // so they always appear together. The pulse restarts the ring animation on every tap.
     var focusPoint by remember(state.sessionGeneration) { mutableStateOf<Offset?>(null) }
+    var focusPulse by remember(state.sessionGeneration) { mutableIntStateOf(0) }
     var previewSize by remember { mutableStateOf(IntSize.Zero) }
     // Held in a MutableState so dragging only recomposes the slider, not the camera UI. Keyed on
     // the session so a relaunch starts at 0 EV while the value survives rotation.
@@ -90,12 +92,21 @@ fun GoogleCameraScreen(
         ) {
             CameraPreview(
                 viewModel = viewModel,
-                onTap = { point -> focusPoint = point }
+                onTap = { point ->
+                    focusPoint = point
+                    focusPulse++
+                }
             )
 
             val point = focusPoint
+            val ringSizePx = with(LocalDensity.current) { 76.dp.toPx() }
+            FocusIndicator(point, focusPulse, ringSizePx)
+
+            // Show the EV slider for every tap, even before the first camera state arrives (the
+            // ring is drawn locally, so gating the slider on `cameraState` made the two diverge).
+            // Only a manual exposure (not reachable from the UI today) would make EV meaningless.
             AnimatedVisibility(
-                visible = point != null && state.cameraState?.exposure is ExposureMode.Auto,
+                visible = point != null && state.cameraState?.exposure !is ExposureMode.Manual,
                 enter = fadeIn(spring(dampingRatio = 0.72f)) + scaleIn(spring(dampingRatio = 0.72f)),
                 exit = fadeOut() + scaleOut(spring(dampingRatio = 0.82f))
             ) {

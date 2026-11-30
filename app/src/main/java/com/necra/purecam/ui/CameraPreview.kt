@@ -28,11 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -57,19 +53,12 @@ internal fun CameraPreview(
     viewModel: CameraViewModel,
     onTap: ((Offset) -> Unit)? = null
 ) {
-    val density = LocalDensity.current
-    val focusRingSize = with(density) { 76.dp.toPx() }
-    var focusPoint by remember { mutableStateOf<Offset?>(null) }
-    var focusPulse by remember { mutableIntStateOf(0) }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(Unit) {
                 detectTapGestures(
                     onTap = { offset ->
-                        focusPoint = offset
-                        focusPulse++
                         viewModel.tapToFocus(offset.x, offset.y)
                         onTap?.invoke(offset)
                     }
@@ -112,7 +101,6 @@ internal fun CameraPreview(
         )
 
         CaptureFlash(viewModel)
-        FocusIndicator(focusPoint, focusPulse, focusRingSize)
     }
 }
 
@@ -139,7 +127,7 @@ private class PreviewTextureView(context: Context) : TextureView(context) {
 }
 
 @Composable
-private fun FocusIndicator(point: Offset?, pulse: Int, ringSizePx: Float) {
+internal fun FocusIndicator(point: Offset?, pulse: Int, ringSizePx: Float) {
     if (point == null) return
     val alpha = remember { Animatable(0f) }
     val scale = remember { Animatable(1f) }
