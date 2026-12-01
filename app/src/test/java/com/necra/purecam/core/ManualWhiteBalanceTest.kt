@@ -173,7 +173,7 @@ class ManualWhiteBalanceTest {
     fun describe_namesEveryMode() {
         assertEquals("Auto", ManualWhiteBalance.describe(WhiteBalanceMode.Auto))
         assertEquals(
-            "Daylight 5500K",
+            "Warm 5500K",
             ManualWhiteBalance.describe(WhiteBalanceMode.Preset(WbPreset.DAYLIGHT))
         )
         assertEquals("4800 K", ManualWhiteBalance.describe(WhiteBalanceMode.Kelvin(4800)))
