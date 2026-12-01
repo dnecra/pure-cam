@@ -61,24 +61,28 @@ enum class Facing { BACK, FRONT, EXTERNAL }
 /** How a lens is reached. See plan section 3.3. */
 enum class LensMode { DIRECT, PHYSICAL, LOGICAL }
 
-/** White-balance presets that Camera2 can select directly. CCT is the nominal display value. */
+/**
+ * White-balance presets that Camera2 can select directly. Each one is a distinct look, from the
+ * coolest render ([INCANDESCENT]) to the warmest ([MOONLIGHT]); [cct] is the nominal colour
+ * temperature shown to the user and [symbol] names a Material Symbols glyph.
+ */
 enum class WbPreset(val label: String, val cct: Int, val symbol: String) {
-    INCANDESCENT("Cloudy", 2856, "wb_cloudy"),
-    FLUORESCENT("Fluorescent", 3800, "wb_iridescent"),
+    INCANDESCENT("Tungsten", 2900, "wb_incandescent"),
+    FLUORESCENT("Fluorescent", 4000, "wb_iridescent"),
     DAYLIGHT("Warm", 5500, "wb_sunny"),
-    CLOUDY_DAYLIGHT("Warmer", 6500, "brightness_high"),
-    TWILIGHT("Sunset", 7000, "wb_twilight"),
-    MOONLIGHT("Moonlight", 7500, "bedtime");
+    CLOUDY_DAYLIGHT("Cloudy", 6500, "cloud"),
+    TWILIGHT("Sunset", 7800, "wb_twilight"),
+    MOONLIGHT("Shade", 8500, "wb_shade");
 
     companion object {
-        /** Fixed order shared by the viewfinder WB button and the settings sheet. */
+        /** Fixed order shared by the viewfinder WB button and the settings sheet: cool to warm. */
         val CYCLE_ORDER: List<WbPreset> = listOf(
+            INCANDESCENT,
+            FLUORESCENT,
             DAYLIGHT,
             CLOUDY_DAYLIGHT,
-            INCANDESCENT,
-            MOONLIGHT,
-            FLUORESCENT,
-            TWILIGHT
+            TWILIGHT,
+            MOONLIGHT
         )
     }
 }

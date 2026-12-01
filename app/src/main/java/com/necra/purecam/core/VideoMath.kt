@@ -103,22 +103,20 @@ object VideoMath {
     }
 
     /**
-     * AE target range for the live photo-mode preview. A 30 fps floor keeps the viewfinder
-     * smooth without pinning the fastest advertised rate, which would cap exposure at 1/60 s in
-     * dim light. A variable range that keeps that floor (e.g. 30..60) is preferred because AE can
-     * still reach the higher rate when there is light; otherwise the lowest fixed rate wins.
-     * When nothing can sustain 30 fps, the range with the most exposure headroom is used.
+     * AE target range for the live photo-mode preview. The viewfinder should run at the fastest
+     * rate the lens advertises (60 fps where available) rather than dropping to 30 fps and looking
+     * choppy. A fixed range at that rate wins because it pins the frame rate exactly; otherwise
+     * the range that reaches it from the lowest floor is used. Only when the lens cannot sustain
+     * 30 fps at all does the preview fall back to the range with the most exposure headroom.
      */
     fun previewAeRange(ranges: List<IntRange>): IntRange? {
         if (ranges.isEmpty()) return null
-        val smooth = ranges.filter { it.first >= 30 }
-        if (smooth.isNotEmpty()) {
-            smooth.filter { it.first != it.last }
-                .minWithOrNull(compareBy({ it.first }, { -it.last }))
-                ?.let { return it }
-            return smooth.minByOrNull { it.first }
+        val maxFps = ranges.maxOf { it.last }
+        if (maxFps < 30) {
+            return ranges.minWithOrNull(compareBy({ it.first }, { -it.last }))
         }
-        return ranges.minWithOrNull(compareBy({ it.first }, { -it.last }))
+        return ranges.firstOrNull { it.first == maxFps && it.last == maxFps }
+            ?: ranges.filter { it.last == maxFps }.minByOrNull { it.first }
     }
 
     /**

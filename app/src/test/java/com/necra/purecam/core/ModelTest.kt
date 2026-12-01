@@ -84,6 +84,19 @@ class ModelTest {
     }
 
     @Test
+    fun wbPresets_areSixDistinctLooksWithWarmKept() {
+        val presets = WbPreset.entries
+
+        assertEquals(6, presets.size)
+        assertEquals(presets.size, presets.map { it.label }.toSet().size)
+        assertEquals(presets.size, presets.map { it.cct }.toSet().size)
+        assertEquals(presets.size, presets.map { it.symbol }.toSet().size)
+        // Cool to warm, so the settings sheet and the WB cycle read as a gradient.
+        assertEquals(presets.sortedBy { it.cct }, WbPreset.CYCLE_ORDER)
+        assertEquals("Warm", WbPreset.DAYLIGHT.label)
+    }
+
+    @Test
     fun noProcessingFlags_areTheSingleSourceOfTruth() {
         assertEquals(100, NoProcessingFlags.JPEG_QUALITY)
         assertEquals(SizeI(0, 0), NoProcessingFlags.THUMBNAIL_SIZE)

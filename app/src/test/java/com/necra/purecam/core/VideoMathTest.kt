@@ -112,22 +112,21 @@ class VideoMathTest {
     }
 
     @Test
-    fun previewAeRange_staysSmoothInsteadOfDroppingTo15Fps() {
-        // A 15 fps floor lets AE slow the viewfinder to 15 fps, which reads as stutter, so the
-        // smooth 30 fps range wins even though it has less exposure headroom.
+    fun previewAeRange_runsAtTheFastestAdvertisedRate() {
+        // The viewfinder should not drop to 30 fps when the lens can pin 60 fps.
         assertEquals(
-            30..30,
+            60..60,
             VideoMath.previewAeRange(listOf(15..15, 15..30, 30..30, 60..60))
         )
-        // A variable range that can reach 60 fps is preferred over a fixed 30 fps one.
+        // A fixed 60 fps range wins over a variable range that can also reach it.
         assertEquals(
-            30..60,
+            60..60,
             VideoMath.previewAeRange(listOf(15..30, 30..30, 30..60, 60..60))
         )
-        // If nothing can sustain 30 fps, keep the most exposure headroom available.
+        // Without a 60 fps range, the fastest advertised rate is still preferred.
         assertEquals(15..30, VideoMath.previewAeRange(listOf(15..15, 15..30)))
+        // If nothing can sustain 30 fps, keep the most exposure headroom available.
         assertEquals(15..15, VideoMath.previewAeRange(listOf(15..15, 24..24)))
-        // A fixed 60 fps range is still smooth, so it wins when it is the only >= 30 fps option.
         assertEquals(60..60, VideoMath.previewAeRange(listOf(24..24, 60..60)))
         assertNull(VideoMath.previewAeRange(emptyList()))
     }
