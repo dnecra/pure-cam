@@ -101,8 +101,6 @@ class CameraController(
         fun onPhotoPreview(thumbnail: android.graphics.Bitmap)
         fun onPhotoSaved(uri: Uri?, error: String?)
         fun onRecordingStarted(config: VideoConfig, withAudio: Boolean)
-        /** The clip stopped and is being finalized before [onRecordingFinished]. */
-        fun onRecordingSaving()
         fun onRecordingFinished(uri: Uri?, error: String?)
         fun onCameraError(message: String)
         fun onLensRemoved(removed: LensProfile, replacement: LensProfile?)
@@ -955,6 +953,7 @@ class CameraController(
      */
     private fun finishRecording(save: Boolean, reconfigure: Boolean, errorOverride: String? = null) {
         val rec = recorder ?: return
+        Log.i(tag, "finishRecording save=$save reconfigure=$reconfigure")
         pendingStop?.let { cameraHandler.removeCallbacks(it) }
         pendingStop = null
         val wasRecording = recording
@@ -971,10 +970,6 @@ class CameraController(
         var uri: Uri? = null
         var error: String? = errorOverride
         if (save && wasRecording && errorOverride == null) {
-            if (rec.isMirroring) {
-                // Mirroring re-encodes the clip; tell the UI before the blocking finalize.
-                mainHandler.post { listener.onRecordingSaving() }
-            }
             try {
                 uri = rec.stop()
                 Log.i(tag, "recording saved: $uri")

@@ -212,7 +212,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
 
     fun setCaptureMode(mode: CaptureMode) {
         if (_uiState.value.captureMode == mode || _uiState.value.recording ||
-            _uiState.value.recordingStarting || _uiState.value.savingVideo
+            _uiState.value.recordingStarting
         ) return
         if (mode == CaptureMode.VIDEO) {
             val canRecord = _uiState.value.supportsVideo ||
@@ -234,14 +234,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun setVideoQuality(quality: VideoQuality) {
-        if (_uiState.value.recording || _uiState.value.savingVideo) return
+        if (_uiState.value.recording) return
         if (!_uiState.value.availableVideoQualities.contains(quality)) return
         prefs.videoQuality = quality
         _uiState.update { it.copy(videoQuality = quality) }
     }
 
     fun setVideoFps(fps: Int) {
-        if (_uiState.value.recording || _uiState.value.savingVideo) return
+        if (_uiState.value.recording) return
         if (!_uiState.value.availableVideoFps.contains(fps)) return
         prefs.videoFps = fps
         _uiState.update { it.copy(videoFps = fps) }
@@ -250,7 +250,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
 
     fun setCaptureAspectMode(mode: CaptureAspectMode) {
         if (_uiState.value.aspectMode == mode || _uiState.value.recording ||
-            _uiState.value.recordingStarting || _uiState.value.savingVideo
+            _uiState.value.recordingStarting
         ) return
         prefs.aspectMode = mode
         _uiState.update { it.copy(aspectMode = mode) }
@@ -304,7 +304,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun flipCamera() {
-        if (_uiState.value.recording || _uiState.value.recordingStarting || _uiState.value.savingVideo ||
+        if (_uiState.value.recording || _uiState.value.recordingStarting ||
             pendingRecordConfig != null
         ) return
         cancelCountdown()
@@ -312,7 +312,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun selectLens(lens: LensProfile) {
-        if (_uiState.value.recording || _uiState.value.recordingStarting || _uiState.value.savingVideo ||
+        if (_uiState.value.recording || _uiState.value.recordingStarting ||
             pendingRecordConfig != null
         ) return
         cancelCountdown()
@@ -645,7 +645,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
             it.copy(
                 recording = true,
                 recordingStarting = false,
-                savingVideo = false,
                 videoQuality = config.quality,
                 videoFps = config.fps
             )
@@ -653,13 +652,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         if (!withAudio) emitMessage(message(R.string.recording_without_audio))
     }
 
-    override fun onRecordingSaving() {
-        // The clip is stopped but may still be mirrored/re-encoded before it is published.
-        _uiState.update { it.copy(recording = false, recordingStarting = false, savingVideo = true) }
-    }
-
     override fun onRecordingFinished(uri: Uri?, error: String?) {
-        _uiState.update { it.copy(recording = false, recordingStarting = false, savingVideo = false) }
+        _uiState.update { it.copy(recording = false, recordingStarting = false) }
         if (uri != null) {
             prefs.lastPhoto = uri
             prefs.lastMediaIsVideo = true
