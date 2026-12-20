@@ -188,6 +188,24 @@ class VideoMathTest {
     }
 
     @Test
+    fun rebaseTimestamp_startsAtZeroAndKeepsSpacing() {
+        val first = 123_993_700_000_000L
+        assertEquals(0L, VideoMath.rebaseTimestamp(first, first))
+        assertEquals(33_333_333L, VideoMath.rebaseTimestamp(first + 33_333_333L, first))
+        // A frame older than the first one clamps to zero instead of going negative.
+        assertEquals(0L, VideoMath.rebaseTimestamp(first - 5_000_000L, first))
+    }
+
+    @Test
+    fun monotonicTimestamp_isStrictlyIncreasing() {
+        assertEquals(1_000L, VideoMath.monotonicTimestamp(1_000L, -1L))
+        assertEquals(2_000L, VideoMath.monotonicTimestamp(2_000L, 1_000L))
+        // Repeated or backwards timestamps advance by one microsecond instead of colliding.
+        assertEquals(3_000L, VideoMath.monotonicTimestamp(2_000L, 2_000L))
+        assertEquals(3_000L, VideoMath.monotonicTimestamp(1_500L, 2_000L))
+    }
+
+    @Test
     fun mirrorAxis_dependsOnTheContainerRotation() {
         // 0/180: display axes match the stored frame, so the stored X axis is flipped.
         assertTrue(VideoMath.mirrorFlipsX(0))

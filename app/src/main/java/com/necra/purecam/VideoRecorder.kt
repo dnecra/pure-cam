@@ -95,22 +95,20 @@ class VideoRecorder(private val context: Context) {
             recorder = r
 
             // MediaRecorder has no mirror option and post-processing would stall the save, so the
-            // flip is applied live while the encoder is fed. If GL cannot be set up the camera
-            // still records straight into the encoder, just unmirrored.
-            val cameraSurface = if (mirror) {
-                try {
-                    LiveVideoMirror(
-                        recorderSurface = r.surface,
-                        width = config.size.width,
-                        height = config.size.height,
-                        flipX = VideoMath.mirrorFlipsX(orientationHint),
-                        flipY = VideoMath.mirrorFlipsY(orientationHint)
-                    ).also { liveMirror = it }.inputSurface
-                } catch (t: Throwable) {
-                    Log.w("PureCam/Video", "live mirror unavailable; recording unmirrored", t)
-                    r.surface
-                }
-            } else {
+            // flip is applied live while the encoder is fed. The GL pass also rebases the camera
+            // timestamps to a zero-based, strictly increasing timeline; absolute timestamps make
+            // MediaRecorder write a movie with a huge duration and a broken edit list. If GL
+            // cannot be set up the camera still records straight into the encoder, unmirrored.
+            val cameraSurface = try {
+                LiveVideoMirror(
+                    recorderSurface = r.surface,
+                    width = config.size.width,
+                    height = config.size.height,
+                    flipX = mirror && VideoMath.mirrorFlipsX(orientationHint),
+                    flipY = mirror && VideoMath.mirrorFlipsY(orientationHint)
+                ).also { liveMirror = it }.inputSurface
+            } catch (t: Throwable) {
+                Log.w("PureCam/Video", "live mirror unavailable; recording directly", t)
                 r.surface
             }
             Log.i(

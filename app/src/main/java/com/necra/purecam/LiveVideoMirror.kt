@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
+import com.necra.purecam.core.VideoMath
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -29,6 +30,10 @@ import java.util.concurrent.TimeUnit
  *
  * The flip axes come from [com.necra.purecam.core.VideoMath.mirrorFlipsX] because the encoder
  * stores frames in sensor orientation and the container applies the rotation hint on playback.
+ *
+ * It also rebases the camera's absolute timestamps to a zero-based, strictly increasing
+ * timeline: the encoder writes whatever presentation time it receives, and absolute values
+ * (nanoseconds since boot) end up as a multi-hour movie duration in the MP4 header.
  */
 internal class LiveVideoMirror(
     recorderSurface: Surface,
@@ -48,6 +53,11 @@ internal class LiveVideoMirror(
     private var active = false
     private var failed = false
     private var mirroredFrames = 0
+
+    // Camera timestamps are absolute clock values. The encoder timeline must start at zero
+    // and never repeat a value, or MediaRecorder writes a movie with a huge duration.
+    private var firstTimestampNs = -1L
+    private var lastTimestampNs = -1L
 
     /** Surface the camera session draws into; the frames are copied to the recorder from GL. */
     val inputSurface: Surface
@@ -127,7 +137,7 @@ internal class LiveVideoMirror(
             texture.updateTexImage()
             if (active) {
                 renderer?.draw(texture)
-                egl?.swapBuffers(texture.timestamp)
+                egl?.swapBuffers(relativeTimestamp(texture.timestamp))
                 mirroredFrames++
             }
         } catch (t: Throwable) {
@@ -135,6 +145,17 @@ internal class LiveVideoMirror(
             failed = true
             Log.e("PureCam/LiveMirror", "live mirror frame failed", t)
         }
+    }
+
+    /** Zero-based presentation time for the encoder, strictly increasing. */
+    private fun relativeTimestamp(rawNs: Long): Long {
+        if (firstTimestampNs < 0) firstTimestampNs = rawNs
+        val rebased = VideoMath.monotonicTimestamp(
+            VideoMath.rebaseTimestamp(rawNs, firstTimestampNs),
+            lastTimestampNs
+        )
+        lastTimestampNs = rebased
+        return rebased
     }
 
     private fun releaseGl() {

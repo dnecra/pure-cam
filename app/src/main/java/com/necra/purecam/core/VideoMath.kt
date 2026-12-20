@@ -141,6 +141,24 @@ object VideoMath {
     fun frameDurationNs(fps: Int): Long = 1_000_000_000L / fps.coerceIn(1, 240)
 
     /**
+     * Rebases a frame timestamp against the first frame of the recording.
+     *
+     * Camera buffer timestamps are absolute clock values (nanoseconds since boot, often
+     * including deep sleep), while the audio track starts near zero. Handing the absolute
+     * value to the encoder makes MediaRecorder write a movie that starts hours in and an
+     * edit list with a giant empty edit - the "34 hour" MP4 that some players cannot seek.
+     * Subtracting the first timestamp keeps the frame spacing but starts the track at 0.
+     */
+    fun rebaseTimestamp(rawNs: Long, firstNs: Long): Long = (rawNs - firstNs).coerceAtLeast(0L)
+
+    /**
+     * Keeps presentation times strictly increasing when the camera repeats a timestamp.
+     * The step is one microsecond because encoder timestamps are rounded to microseconds.
+     */
+    fun monotonicTimestamp(candidateNs: Long, lastNs: Long): Long =
+        if (candidateNs > lastNs) candidateNs else lastNs + 1_000L
+
+    /**
      * Whether mirroring the *displayed* image horizontally means flipping the stored frames'
      * horizontal axis.
      *
