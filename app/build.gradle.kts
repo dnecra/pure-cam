@@ -5,14 +5,18 @@ plugins {
 
 android {
     namespace = "com.necra.purecam"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "com.necra.purecam"
         minSdk = 34
         targetSdk = 37
-        versionCode = 1
-        versionName = "2.0"
+        versionCode = 6
+        versionName = "3.4"
     }
 
     buildTypes {
@@ -25,9 +29,8 @@ android {
             )
         }
         debug {
-            // Keep the familiar, debug-signed APK installable while applying R8 shrinking.
-            // R8 optimization is disabled when debuggable is true, so this compact variant
-            // cannot attach a debugger; release keeps the same shrink settings.
+            // Keep the debug-signed APK installable out of the box while applying full R8
+            // shrinking and optimization so runtime performance matches release.
             isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
@@ -69,6 +72,13 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.ktx)
+
+    // CameraX 1.7 + Compose-native CameraXViewfinder (zero-copy SurfaceView backend)
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.video)
+    implementation(libs.androidx.camera.compose)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

@@ -31,32 +31,32 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.necra.purecam.R
 import com.necra.purecam.presentation.CameraSignal
 import com.necra.purecam.presentation.CameraViewModel
 
 /**
- * Root of the UI tree. Shows the permission gate, the camera screen and the camera error
- * dialog. Keep this composable free of camera details: it only routes state.
+ * Root UI host. Collects ONLY [CameraViewModel.permissionUi] so camera state changes never
+ * trigger recomposition at the root of the Compose tree.
  */
 @Composable
 fun PureCamApp(viewModel: CameraViewModel) {
-    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val permissionState by viewModel.permissionUi.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         viewModel.setPermission(granted)
@@ -71,52 +71,48 @@ fun PureCamApp(viewModel: CameraViewModel) {
 
     var autoRequested by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        if (!state.hasPermission && !autoRequested) {
+        if (!permissionState.hasCameraPermission && !autoRequested) {
             autoRequested = true
-            permissionLauncher.launch(Manifest.permission.CAMERA)
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
     LaunchedEffect(audioPermissionLauncher) {
         viewModel.signals.collect { signal ->
-            when (signal) {
-                // Status messages are intentionally not surfaced as toasts/snackbars.
-                is CameraSignal.Message -> Unit
-                CameraSignal.RequestAudioPermission ->
-                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                CameraSignal.CaptureFlash -> Unit
+            if (signal is CameraSignal.RequestAudioPermission) {
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
     }
 
     Surface(
-        modifier = Modifier.fillMaxSize().preferredFrameRate(FrameRateCategory.High),
+        modifier = Modifier
+            .fillMaxSize()
+            .preferredFrameRate(FrameRateCategory.High),
         color = MaterialTheme.colorScheme.surfaceDim
     ) {
-        if (state.hasPermission) {
-            GoogleCameraScreen(
-                state = state,
+        if (permissionState.hasCameraPermission) {
+            CameraScreen(
                 viewModel = viewModel,
-                onOpenPhoto = { uri -> openMedia(context, uri) }
+                onOpenMedia = { uri -> openMedia(context, uri) }
             )
         } else {
+            val permanentlyDenied = permissionState.cameraPermissionDenied &&
+                activity?.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) == false
             PermissionScreen(
-                permanentlyDenied = state.permissionDenied &&
-                    activity?.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) == false,
+                permanentlyDenied = permanentlyDenied,
                 onRequest = {
-                    val needsSettings = state.permissionDenied &&
-                        activity?.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) == false
-                    if (needsSettings) {
+                    if (permanentlyDenied) {
                         openAppSettings(context)
                     } else {
-                        permissionLauncher.launch(Manifest.permission.CAMERA)
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                     }
                 }
             )
         }
     }
 
-    state.cameraError?.let { message ->
+    permissionState.cameraError?.let { message ->
         AlertDialog(
             onDismissRequest = viewModel::dismissError,
             title = { Text(stringResource(R.string.camera_error)) },
@@ -147,7 +143,7 @@ private fun PermissionScreen(permanentlyDenied: Boolean, onRequest: () -> Unit) 
     ) {
         Box(
             modifier = Modifier
-                .size(76.dp)
+                .size(80.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.primaryContainer),
             contentAlignment = Alignment.Center
@@ -156,7 +152,7 @@ private fun PermissionScreen(permanentlyDenied: Boolean, onRequest: () -> Unit) 
                 painter = painterResource(R.drawable.ic_camera),
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(34.dp)
+                modifier = Modifier.size(36.dp)
             )
         }
         Spacer(Modifier.height(24.dp))
@@ -173,7 +169,12 @@ private fun PermissionScreen(permanentlyDenied: Boolean, onRequest: () -> Unit) 
             textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(28.dp))
-        Button(onClick = hapticAction(onRequest), modifier = Modifier.fillMaxWidth()) {
+        Button(
+            onClick = hapticAction(onRequest),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+        ) {
             Text(stringResource(if (permanentlyDenied) R.string.open_settings else R.string.grant_permission))
         }
     }

@@ -3,29 +3,26 @@ package com.necra.purecam.presentation
 import android.Manifest
 import android.app.Application
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.net.Uri
-import android.graphics.SurfaceTexture
-import android.view.TextureView
+import android.view.Surface
 import androidx.annotation.StringRes
+import androidx.camera.core.MeteringPoint
+import androidx.camera.core.SurfaceRequest
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
-import com.necra.purecam.CameraController
-import com.necra.purecam.LensCatalog
 import com.necra.purecam.R
-import com.necra.purecam.core.AspectMath
-import com.necra.purecam.core.AspectPlan
-import com.necra.purecam.core.CameraState
+import com.necra.purecam.camera.CameraBindConfig
+import com.necra.purecam.camera.CameraCapabilities
+import com.necra.purecam.camera.PureCameraEngine
 import com.necra.purecam.core.CaptureAspectMode
-import com.necra.purecam.core.ExposureMode
+import com.necra.purecam.core.CaptureMode
 import com.necra.purecam.core.Facing
-import com.necra.purecam.core.FocusMode
-import com.necra.purecam.core.LensMode
-import com.necra.purecam.core.LensProfile
-import com.necra.purecam.core.VideoConfig
-import com.necra.purecam.core.VideoMath
-import com.necra.purecam.core.VideoQuality
+import com.necra.purecam.core.LensStop
+import com.necra.purecam.core.LivePhotoMode
 import com.necra.purecam.core.OverlayStyle
+import com.necra.purecam.core.TimerMode
+import com.necra.purecam.core.VideoMath
+import com.necra.purecam.core.VideoQualityOption
 import com.necra.purecam.core.WbPreset
 import com.necra.purecam.core.WhiteBalanceMode
 import com.necra.purecam.data.UiPreferences
@@ -33,254 +30,548 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
-/**
- * Owns the camera session and turns user intents into [CameraUiState] snapshots.
- *
- * The camera machinery itself lives in [CameraController] (data layer); this view-model only
- * adapts its callback API into flows and implements the screen's intent functions. All state
- * changes land on the main thread because the controller marshals callbacks through its
- * main handler.
- */
-class CameraViewModel(application: Application) : AndroidViewModel(application), CameraController.Listener {
+class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = UiPreferences(application)
 
-    private val _uiState = MutableStateFlow(
-        CameraUiState(
-            hasPermission = hasPermission(),
-            grid = prefs.gridVisible,
-            timer = prefs.timer,
-            lastPhoto = prefs.lastPhoto,
-            lastMediaIsVideo = prefs.lastMediaIsVideo,
-            captureMode = CaptureMode.PHOTO,
-            videoQuality = prefs.videoQuality,
-            videoFps = prefs.videoFps,
-            aspectMode = prefs.aspectMode,
-            enabledWbPresets = prefs.enabledWbPresets,
-            enabledOverlays = prefs.enabledOverlays,
-            frontCameraFlipSave = prefs.frontCameraFlipSave,
-            flashBehavior = prefs.flashBehavior,
-            photoVideoExposure = prefs.photoVideoExposure,
-            audioGranted = hasAudioPermission()
+    private val engine = PureCameraEngine(
+        context = application,
+        onPhotoPreview = { bmp ->
+            _captureUi.update {
+                it.copy(instantPreview = bmp, instantPreviewBaseUri = it.lastMediaUri)
+            }
+        },
+        onPhotoSaved = { uri, error ->
+            if (uri != null) {
+                prefs.lastPhoto = uri
+                prefs.lastMediaIsVideo = false
+                _captureUi.update {
+                    it.copy(lastMediaUri = uri, lastMediaIsVideo = false)
+                }
+            } else if (error != null) {
+                _captureUi.update { it.copy(instantPreview = null, instantPreviewBaseUri = null) }
+                emitStatus(error)
+            }
+        },
+        onLivePhotoSaved = {
+            emitStatus(str(R.string.live_photo_saved))
+        },
+        onRecordingStarted = { withAudio ->
+            _captureUi.update { it.copy(recording = true, recordingDurationMs = 0L) }
+            syncBusyFlag()
+            if (!withAudio) emitStatus(str(R.string.recording_without_audio))
+        },
+        onRecordingDuration = { durationMs ->
+            _captureUi.update { it.copy(recordingDurationMs = durationMs) }
+        },
+        onRecordingFinished = { uri, error ->
+            _captureUi.update { it.copy(recording = false, recordingDurationMs = 0L) }
+            syncBusyFlag()
+            if (uri != null) {
+                prefs.lastPhoto = uri
+                prefs.lastMediaIsVideo = true
+                _captureUi.update {
+                    it.copy(
+                        lastMediaUri = uri,
+                        lastMediaIsVideo = true,
+                        instantPreview = null,
+                        instantPreviewBaseUri = null
+                    )
+                }
+                emitStatus(str(R.string.video_saved))
+            } else if (error != null) {
+                emitStatus(error)
+            }
+        }
+    )
+
+    val surfaceRequest: StateFlow<SurfaceRequest?> = engine.surfaceRequest
+    val zoomRatio: StateFlow<Float> = engine.zoomRatio
+
+    private val _deviceRotation = MutableStateFlow(0)
+    val deviceRotation: StateFlow<Int> = _deviceRotation.asStateFlow()
+
+    private val _permissionUi = MutableStateFlow(
+        PermissionUiState(hasCameraPermission = hasCameraPermission())
+    )
+    val permissionUi: StateFlow<PermissionUiState> = _permissionUi.asStateFlow()
+
+    private val _viewfinderUi = MutableStateFlow(
+        ViewfinderUiState(
+            aspectRatio = prefs.aspectMode.portraitAspect,
+            facing = Facing.BACK,
+            gridVisible = prefs.gridVisible
         )
     )
-    val uiState = _uiState.asStateFlow()
-    private val _previewFacing = MutableStateFlow<Facing?>(null)
+    val viewfinderUi: StateFlow<ViewfinderUiState> = _viewfinderUi.asStateFlow()
 
-    /**
-     * Minimal state consumed by the live preview surface. Extracted into its own flow so that
-     * zoom, capture-state, and other control changes never cause the [AndroidView] hosting
-     * the [TextureView] to recompose — it only reacts to lens/session changes that actually
-     * alter the framing.
-     *
-     * The selected lens is the source of truth for the selfie mirror: it changes the instant the
-     * camera switches, while the preview-ready callback can still hold the previous lens. The
-     * callback only fills in while no lens has been selected yet.
-     */
-    val previewState = combine(_previewFacing, _uiState) { facing, ui ->
-        PreviewState(facing = ui.lens?.facing ?: facing)
-    }.distinctUntilChanged()
+    private val _controlsUi = MutableStateFlow(
+        ControlsUiState(
+            captureMode = CaptureMode.PHOTO,
+            timer = prefs.timer,
+            gridVisible = prefs.gridVisible,
+            livePhotoMode = prefs.livePhotoMode,
+            wbMode = prefs.whiteBalance,
+            steadySpecLabel = buildSpecLabel(
+                mode = CaptureMode.PHOTO,
+                aspectMode = prefs.aspectMode,
+                livePhotoMode = prefs.livePhotoMode,
+                flashOn = false,
+                overlays = prefs.enabledOverlays,
+                videoQuality = prefs.videoQuality,
+                videoFps = prefs.videoFps
+            )
+        )
+    )
+    val controlsUi: StateFlow<ControlsUiState> = _controlsUi.asStateFlow()
+
+    private val _captureUi = MutableStateFlow(
+        CaptureUiState(
+            captureMode = CaptureMode.PHOTO,
+            lastMediaUri = prefs.lastPhoto,
+            lastMediaIsVideo = prefs.lastMediaIsVideo
+        )
+    )
+    val captureUi: StateFlow<CaptureUiState> = _captureUi.asStateFlow()
+
+    private val _settingsUi = MutableStateFlow(
+        SettingsUiState(
+            aspectMode = prefs.aspectMode,
+            livePhotoMode = prefs.livePhotoMode,
+            enabledWbPresets = prefs.enabledWbPresets,
+            currentWbMode = prefs.whiteBalance,
+            enabledOverlays = prefs.enabledOverlays,
+            frontMirrorSave = prefs.frontCameraFlipSave,
+            videoQuality = prefs.videoQuality,
+            videoFps = prefs.videoFps
+        )
+    )
+    val settingsUi: StateFlow<SettingsUiState> = _settingsUi.asStateFlow()
+
+    private val _bindConfig = MutableStateFlow(
+        CameraBindConfig(
+            facing = Facing.BACK,
+            mode = CaptureMode.PHOTO,
+            aspectMode = prefs.aspectMode,
+            videoQuality = prefs.videoQuality,
+            videoFps = prefs.videoFps,
+            frontMirrorSave = prefs.frontCameraFlipSave,
+            livePhotoMode = prefs.livePhotoMode
+        )
+    )
+    val bindConfig: StateFlow<CameraBindConfig> = _bindConfig.asStateFlow()
 
     private val _signals = MutableSharedFlow<CameraSignal>(extraBufferCapacity = 16)
-    val signals = _signals.asSharedFlow()
+    val signals: SharedFlow<CameraSignal> = _signals.asSharedFlow()
 
-    private var controller: CameraController? = null
-    private var preview: TextureView? = null
-    private var resumed = false
+    var exposureCompensationEv: Float = 0f
+        private set
+
     private var countdownJob: Job? = null
-    /** Live zoom for gesture accumulation; not pushed through UI state while pinching. */
-    private var currentZoom = 1f
     private var audioPermissionAsked = false
-    private var pendingRecordConfig: VideoConfig? = null
-    private var restoredWbCameraId: String? = null
-    /** Camera the user is on, so a re-created controller reopens it instead of the back camera. */
-    private var lastFacing: Facing? = null
+    private var pendingRecordAfterAudio = false
 
     init {
-        // Capture mode is a session choice: always start a fresh app launch in photo mode.
-        prefs.captureMode = CaptureMode.PHOTO
-    }
-
-    // ------------------------------------------------------------------ host lifecycle
-
-    /** Called from the AndroidView factory. Re-attaches cleanly after activity recreation. */
-    fun attachPreview(previewView: TextureView) {
-        if (preview === previewView && controller != null) return
-        _previewFacing.value = null
-        controller?.shutdown()
-        restoredWbCameraId = null
-        controller = CameraController(getApplication(), previewView, this).also {
-            preview = previewView
-            // Queued before start(), so restored preferences are honoured from the first session.
-            it.setInitialFacing(lastFacing)
-            it.setVideoMode(_uiState.value.videoMode)
-            it.setCaptureAspectMode(_uiState.value.aspectMode)
-            it.setDeviceRotation(_uiState.value.deviceRotation)
-            it.setOverlays(_uiState.value.enabledOverlays)
-            it.setMirrorFrontPhotos(_uiState.value.frontCameraFlipSave)
-            it.setLateFlashBehavior(_uiState.value.flashBehavior == FlashBehavior.LATE)
-            it.setVideoStyleExposure(_uiState.value.photoVideoExposure)
-            it.setVideoFpsPreference(_uiState.value.videoFps)
+        viewModelScope.launch {
+            combine(
+                engine.capabilities,
+                engine.hasBackCamera,
+                engine.hasFrontCamera,
+                engine.isReady
+            ) { caps, hasBack, hasFront, ready ->
+                EngineSnapshot(caps, hasBack, hasFront, ready)
+            }.collect { snap ->
+                applyCapabilities(snap)
+            }
         }
-        startIfAllowed()
+        viewModelScope.launch {
+            engine.cameraError.collect { err ->
+                _permissionUi.update { it.copy(cameraError = err) }
+            }
+        }
     }
 
-    fun onPreviewSurfaceAvailable(surfaceTexture: SurfaceTexture) {
-        controller?.onSurfaceAvailable(surfaceTexture)
+    private data class EngineSnapshot(
+        val caps: CameraCapabilities?,
+        val hasBack: Boolean,
+        val hasFront: Boolean,
+        val ready: Boolean
+    )
+
+    private fun applyCapabilities(snap: EngineSnapshot) {
+        val caps = snap.caps
+        val canFlip = snap.hasBack && snap.hasFront
+        val supportedWb = caps?.supportedWbPresets ?: emptySet()
+        val orderedWb = WbPreset.CYCLE_ORDER.filter { it in supportedWb }
+        val enabledWb = _settingsUi.value.enabledWbPresets
+        val wbCycleEnabled = orderedWb.any { it in enabledWb }
+
+        val currentWb = _controlsUi.value.wbMode
+        val validWb = when (currentWb) {
+            WhiteBalanceMode.Auto -> WhiteBalanceMode.Auto
+            is WhiteBalanceMode.Preset ->
+                if (caps == null || currentWb.preset in supportedWb) currentWb else WhiteBalanceMode.Auto
+        }
+
+        val supportedQualities = caps?.supportedVideoQualities.orEmpty()
+        val supportedFps = caps?.supportedVideoFps.orEmpty()
+        val effectiveQuality = if (supportedQualities.isEmpty()) {
+            _settingsUi.value.videoQuality
+        } else if (_settingsUi.value.videoQuality in supportedQualities) {
+            _settingsUi.value.videoQuality
+        } else {
+            VideoMath.defaultQuality(supportedQualities) ?: _settingsUi.value.videoQuality
+        }
+        val effectiveFps = if (supportedFps.isEmpty()) {
+            _settingsUi.value.videoFps
+        } else {
+            VideoMath.fpsFor(_settingsUi.value.videoFps, supportedFps)
+        }
+
+        val supportsVideo = caps?.supportsVideo ?: true
+        if (!supportsVideo && _controlsUi.value.captureMode == CaptureMode.VIDEO) {
+            _controlsUi.update { it.copy(captureMode = CaptureMode.PHOTO) }
+            _captureUi.update { it.copy(captureMode = CaptureMode.PHOTO) }
+            _bindConfig.update { it.copy(mode = CaptureMode.PHOTO) }
+            emitStatus(str(R.string.video_unavailable))
+        }
+
+        val flashAvailable = caps?.hasFlash == true
+        val flashOn = _controlsUi.value.flashOn && flashAvailable
+
+        _viewfinderUi.update {
+            it.copy(
+                facing = caps?.facing ?: _bindConfig.value.facing,
+                supportsExposureCompensation = caps?.supportsExposureCompensation ?: true
+            )
+        }
+        _settingsUi.update {
+            it.copy(
+                supportedWbPresets = orderedWb,
+                currentWbMode = validWb,
+                supportsVideo = supportsVideo,
+                videoQuality = effectiveQuality,
+                availableVideoQualities = supportedQualities,
+                videoFps = effectiveFps,
+                availableVideoFps = supportedFps
+            )
+        }
+        _controlsUi.update {
+            it.copy(
+                ready = snap.ready,
+                supportsVideo = supportsVideo,
+                canFlip = canFlip,
+                flashAvailable = flashAvailable,
+                flashOn = flashOn,
+                lensStops = caps?.lensStops.orEmpty(),
+                minZoomRatio = caps?.minZoomRatio ?: 1f,
+                maxZoomRatio = caps?.maxZoomRatio ?: 5f,
+                wbMode = validWb,
+                wbCycleEnabled = wbCycleEnabled,
+                steadySpecLabel = buildSpecLabel(
+                    mode = it.captureMode,
+                    aspectMode = _settingsUi.value.aspectMode,
+                    livePhotoMode = _settingsUi.value.livePhotoMode,
+                    flashOn = flashOn,
+                    overlays = _settingsUi.value.enabledOverlays,
+                    videoQuality = effectiveQuality,
+                    videoFps = effectiveFps
+                )
+            )
+        }
     }
 
-    fun onPreviewSurfaceDestroyed(surfaceTexture: SurfaceTexture) {
-        _previewFacing.value = null
-        controller?.onSurfaceDestroyed(surfaceTexture)
+    // ------------------------------------------------------------------ lifecycle & binding
+
+    suspend fun bindCamera(lifecycleOwner: LifecycleOwner, config: CameraBindConfig) {
+        engine.bind(
+            lifecycleOwner = lifecycleOwner,
+            config = config,
+            wb = _controlsUi.value.wbMode,
+            flashOn = _controlsUi.value.flashOn
+        )
     }
 
     fun onResume() {
-        resumed = true
-        _uiState.update { it.copy(hasPermission = hasPermission()) }
-        startIfAllowed()
+        _permissionUi.update { it.copy(hasCameraPermission = hasCameraPermission()) }
     }
 
     fun onPause() {
-        resumed = false
         cancelCountdown()
-        controller?.stop()
-        _previewFacing.value = null
-        _uiState.update { it.copy(recording = false, recordingStarting = false) }
+        if (_captureUi.value.recording) {
+            engine.stopRecording()
+        }
     }
 
-    /**
-     * Returns the session to its cold-start state without touching the user's saved
-     * preferences (grid, timer, aspect, video quality, white balance, overlays, flash behavior,
-     * front mirror and the last media item all stay).
-     *
-     * Called when the launcher re-opens the app, so reopening it — even when Android kept the
-     * process alive — always starts from the same defaults.
-     */
     fun resetSession() {
-        // A pending audio request owns the next recording; leave it alone.
-        if (pendingRecordConfig != null) return
+        if (pendingRecordAfterAudio) return
         cancelCountdown()
-        lastFacing = null
-        prefs.captureMode = CaptureMode.PHOTO
-        exposureCompensation = 0f
-        currentZoom = 1f
-        _uiState.update {
+        if (_captureUi.value.recording) engine.stopRecording()
+        exposureCompensationEv = 0f
+        engine.setExposureCompensation(0f)
+        engine.setZoomRatio(1f)
+        engine.setFlash(false)
+        _viewfinderUi.update {
             it.copy(
-                captureMode = CaptureMode.PHOTO,
+                facing = Facing.BACK,
                 countdown = null,
-                zoom = 1f,
                 sessionGeneration = it.sessionGeneration + 1
             )
         }
-        controller?.resetSessionState()
+        _controlsUi.update {
+            it.copy(
+                captureMode = CaptureMode.PHOTO,
+                flashOn = false,
+                steadySpecLabel = buildSpecLabel(
+                    mode = CaptureMode.PHOTO,
+                    aspectMode = _settingsUi.value.aspectMode,
+                    livePhotoMode = _settingsUi.value.livePhotoMode,
+                    flashOn = false,
+                    overlays = _settingsUi.value.enabledOverlays,
+                    videoQuality = _settingsUi.value.videoQuality,
+                    videoFps = _settingsUi.value.videoFps
+                )
+            )
+        }
+        _captureUi.update { it.copy(captureMode = CaptureMode.PHOTO) }
+        _bindConfig.update {
+            it.copy(
+                facing = Facing.BACK,
+                mode = CaptureMode.PHOTO
+            )
+        }
     }
 
     fun setPermission(granted: Boolean) {
-        _uiState.update { it.copy(hasPermission = granted, permissionDenied = it.permissionDenied && !granted) }
-        if (granted) startIfAllowed()
+        _permissionUi.update {
+            it.copy(
+                hasCameraPermission = granted,
+                cameraPermissionDenied = it.cameraPermissionDenied && !granted
+            )
+        }
     }
 
     fun onPermissionDenied() {
-        _uiState.update { it.copy(permissionDenied = true) }
+        _permissionUi.update { it.copy(cameraPermissionDenied = true) }
     }
 
     fun setDeviceRotation(degrees: Int) {
-        controller?.setDeviceRotation(degrees)
-        _uiState.update { it.copy(deviceRotation = degrees) }
-    }
-
-    private fun startIfAllowed() {
-        if (resumed && _uiState.value.hasPermission) controller?.start()
-    }
-
-    private fun hasPermission(): Boolean = getApplication<Application>()
-        .checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-
-    private fun hasAudioPermission(): Boolean = getApplication<Application>()
-        .checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-
-    // ------------------------------------------------------------------ intents
-
-    fun setCaptureMode(mode: CaptureMode) {
-        if (_uiState.value.captureMode == mode || _uiState.value.recording ||
-            _uiState.value.recordingStarting
-        ) return
-        if (mode == CaptureMode.VIDEO) {
-            val canRecord = _uiState.value.supportsVideo ||
-                _uiState.value.lens?.let {
-                    VideoMath.availableQualities(
-                        it.videoSizes,
-                        AspectMath.videoOutputAspect(it, _uiState.value.aspectMode)
-                    ).isNotEmpty()
-                } == true
-            if (!canRecord) {
-                emitMessage(message(R.string.video_unavailable))
-                return
-            }
+        _deviceRotation.value = degrees
+        val surfaceRot = when (degrees) {
+            90 -> Surface.ROTATION_270
+            180 -> Surface.ROTATION_180
+            270 -> Surface.ROTATION_90
+            else -> Surface.ROTATION_0
         }
-        cancelCountdown()
-        prefs.captureMode = mode
-        _uiState.update { it.copy(captureMode = mode) }
-        controller?.setVideoMode(mode == CaptureMode.VIDEO)
+        engine.setTargetRotation(surfaceRot)
     }
 
-    fun setVideoQuality(quality: VideoQuality) {
-        if (_uiState.value.recording) return
-        if (!_uiState.value.availableVideoQualities.contains(quality)) return
-        prefs.videoQuality = quality
-        _uiState.update { it.copy(videoQuality = quality) }
+    fun dismissError() {
+        engine.clearError()
+        _permissionUi.update { it.copy(cameraError = null) }
     }
 
-    fun setVideoFps(fps: Int) {
-        if (_uiState.value.recording) return
-        if (!_uiState.value.availableVideoFps.contains(fps)) return
-        prefs.videoFps = fps
-        _uiState.update { it.copy(videoFps = fps) }
-        controller?.setVideoFpsPreference(fps)
+    fun retryCamera() {
+        engine.clearError()
+        _permissionUi.update { it.copy(cameraError = null) }
+        _bindConfig.value = _bindConfig.value.copy()
     }
 
-    fun setCaptureAspectMode(mode: CaptureAspectMode) {
-        if (_uiState.value.aspectMode == mode || _uiState.value.recording ||
-            _uiState.value.recordingStarting
-        ) return
-        prefs.aspectMode = mode
-        _uiState.update { it.copy(aspectMode = mode) }
-        controller?.setCaptureAspectMode(mode)
+    // ------------------------------------------------------------------ camera actions
+
+    fun onShutter(): Boolean {
+        if (_viewfinderUi.value.countdown != null) {
+            cancelCountdown()
+            return true
+        }
+        if (_controlsUi.value.captureMode == CaptureMode.VIDEO) {
+            if (_captureUi.value.recording) {
+                engine.stopRecording()
+            } else {
+                requestRecording()
+            }
+            return true
+        }
+        if (_captureUi.value.capturing) return false
+        val seconds = _controlsUi.value.timer.seconds
+        if (seconds == 0) firePhotoCapture() else startCountdown(seconds)
+        return true
     }
 
-    fun setFlash(on: Boolean) {
-        val s = _uiState.value.cameraState ?: return
-        if (on && !s.lens.flashAvailable) {
-            emitMessage(message(R.string.no_flash))
+    private fun firePhotoCapture() {
+        if (_captureUi.value.capturing) return
+        _captureUi.update { it.copy(capturing = true) }
+        syncBusyFlag()
+        engine.capturePhoto(
+            overlays = _settingsUi.value.enabledOverlays,
+            mirrorFrontPhotos = _settingsUi.value.frontMirrorSave,
+            onStarted = {
+                _signals.tryEmit(CameraSignal.CaptureFlash)
+            },
+            onFinished = { error ->
+                _captureUi.update { it.copy(capturing = false) }
+                syncBusyFlag()
+                if (error != null) emitStatus(error)
+            }
+        )
+    }
+
+    private fun requestRecording() {
+        if (_captureUi.value.recording || _captureUi.value.capturing) return
+        if (!_controlsUi.value.supportsVideo) {
+            emitStatus(str(R.string.video_unavailable))
             return
         }
-        if (s.flash == on) return
-        controller?.setFlash(on)
-        emitMessage(message(if (on) R.string.flash_on else R.string.flash_off))
+        if (!hasAudioPermission() && !audioPermissionAsked) {
+            audioPermissionAsked = true
+            pendingRecordAfterAudio = true
+            _signals.tryEmit(CameraSignal.RequestAudioPermission)
+            return
+        }
+        engine.startRecording(withAudio = hasAudioPermission())
+    }
+
+    fun onAudioPermissionResult(granted: Boolean) {
+        audioPermissionAsked = true
+        if (!pendingRecordAfterAudio) return
+        pendingRecordAfterAudio = false
+        if (!granted) emitStatus(str(R.string.recording_without_audio))
+        engine.startRecording(withAudio = granted)
+    }
+
+    fun setCaptureMode(mode: CaptureMode) {
+        if (_controlsUi.value.captureMode == mode || _captureUi.value.recording || _captureUi.value.capturing) {
+            return
+        }
+        if (mode == CaptureMode.VIDEO && !_controlsUi.value.supportsVideo) {
+            emitStatus(str(R.string.video_unavailable))
+            return
+        }
+        cancelCountdown()
+        _controlsUi.update {
+            it.copy(
+                captureMode = mode,
+                steadySpecLabel = buildSpecLabel(
+                    mode = mode,
+                    aspectMode = _settingsUi.value.aspectMode,
+                    livePhotoMode = _settingsUi.value.livePhotoMode,
+                    flashOn = it.flashOn,
+                    overlays = _settingsUi.value.enabledOverlays,
+                    videoQuality = _settingsUi.value.videoQuality,
+                    videoFps = _settingsUi.value.videoFps
+                )
+            )
+        }
+        _captureUi.update { it.copy(captureMode = mode) }
+        _bindConfig.update { it.copy(mode = mode) }
+    }
+
+    fun flipCamera() {
+        if (_captureUi.value.recording || _captureUi.value.capturing || !_controlsUi.value.canFlip) return
+        cancelCountdown()
+        exposureCompensationEv = 0f
+        val nextFacing = if (_bindConfig.value.facing == Facing.BACK) Facing.FRONT else Facing.BACK
+        _viewfinderUi.update { it.copy(facing = nextFacing) }
+        _controlsUi.update { it.copy(flashOn = false) }
+        _bindConfig.update { it.copy(facing = nextFacing) }
+    }
+
+    fun selectLensStop(stop: LensStop) {
+        if (_captureUi.value.capturing) return
+        engine.setZoomRatio(stop.zoomRatio)
+    }
+
+    fun zoomBy(factor: Float) {
+        engine.setZoomRatio(zoomRatio.value * factor)
+    }
+
+    fun toggleDoubleTapZoom() {
+        val current = zoomRatio.value
+        val max = _controlsUi.value.maxZoomRatio
+        val target = if (current > 1.4f) 1f else 2f.coerceAtMost(max)
+        engine.setZoomRatio(target)
+    }
+
+    fun tapToFocus(meteringPoint: MeteringPoint) {
+        engine.tapToFocus(meteringPoint)
+    }
+
+    fun setExposureCompensation(ev: Float) {
+        exposureCompensationEv = ev
+        engine.setExposureCompensation(ev)
     }
 
     fun toggleFlash() {
-        val s = _uiState.value.cameraState ?: return
-        setFlash(!s.flash)
+        if (!_controlsUi.value.flashAvailable) {
+            emitStatus(str(R.string.no_flash))
+            return
+        }
+        val next = !_controlsUi.value.flashOn
+        _controlsUi.update {
+            it.copy(
+                flashOn = next,
+                steadySpecLabel = buildSpecLabel(
+                    mode = it.captureMode,
+                    aspectMode = _settingsUi.value.aspectMode,
+                    livePhotoMode = _settingsUi.value.livePhotoMode,
+                    flashOn = next,
+                    overlays = _settingsUi.value.enabledOverlays,
+                    videoQuality = _settingsUi.value.videoQuality,
+                    videoFps = _settingsUi.value.videoFps
+                )
+            )
+        }
+        engine.setFlash(next)
+        emitStatus(str(if (next) R.string.flash_on else R.string.flash_off))
     }
 
-    fun setTimer(mode: TimerMode) {
-        if (_uiState.value.recording || _uiState.value.timer == mode) return
+    fun toggleLivePhoto() {
+        setLivePhotoMode(_settingsUi.value.livePhotoMode.toggle())
+    }
+
+    fun setLivePhotoMode(mode: LivePhotoMode) {
+        if (_settingsUi.value.livePhotoMode == mode || _captureUi.value.recording) return
+        prefs.livePhotoMode = mode
+        _settingsUi.update { it.copy(livePhotoMode = mode) }
+        _controlsUi.update {
+            it.copy(
+                livePhotoMode = mode,
+                steadySpecLabel = buildSpecLabel(
+                    mode = it.captureMode,
+                    aspectMode = _settingsUi.value.aspectMode,
+                    livePhotoMode = mode,
+                    flashOn = it.flashOn,
+                    overlays = _settingsUi.value.enabledOverlays,
+                    videoQuality = _settingsUi.value.videoQuality,
+                    videoFps = _settingsUi.value.videoFps
+                )
+            )
+        }
+        _bindConfig.update { it.copy(livePhotoMode = mode) }
+        emitStatus(
+            str(
+                if (mode == LivePhotoMode.AUTO) R.string.live_photo_auto else R.string.live_photo_off
+            )
+        )
+    }
+
+    fun cycleTimer() {
+        if (_captureUi.value.recording) return
         cancelCountdown()
-        prefs.timer = mode
-        _uiState.update { it.copy(timer = mode) }
-        emitMessage(
-            message(
-                when (mode) {
+        val next = _controlsUi.value.timer.next()
+        prefs.timer = next
+        _controlsUi.update { it.copy(timer = next) }
+        emitStatus(
+            str(
+                when (next) {
                     TimerMode.OFF -> R.string.timer_off
                     TimerMode.THREE -> R.string.timer_3s_set
                     TimerMode.TEN -> R.string.timer_10s_set
@@ -289,73 +580,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         )
     }
 
-    fun cycleTimer() {
-        setTimer(_uiState.value.timer.next())
-    }
-
-    fun setGrid(visible: Boolean) {
-        if (_uiState.value.grid == visible) return
-        prefs.gridVisible = visible
-        _uiState.update { it.copy(grid = visible) }
-    }
-
     fun toggleGrid() {
-        setGrid(!_uiState.value.grid)
+        val next = !_controlsUi.value.gridVisible
+        prefs.gridVisible = next
+        _controlsUi.update { it.copy(gridVisible = next) }
+        _viewfinderUi.update { it.copy(gridVisible = next) }
     }
 
-    fun flipCamera() {
-        if (_uiState.value.recording || _uiState.value.recordingStarting ||
-            pendingRecordConfig != null
-        ) return
-        cancelCountdown()
-        controller?.flipFacing()
-    }
-
-    fun selectLens(lens: LensProfile) {
-        if (_uiState.value.recording || _uiState.value.recordingStarting ||
-            pendingRecordConfig != null
-        ) return
-        cancelCountdown()
-        controller?.setLens(lens)
-    }
-
-    fun tapToFocus(viewX: Float, viewY: Float) {
-        controller?.tapToFocus(viewX, viewY)
-    }
-
-    fun zoomBy(factor: Float) {
-        if (_uiState.value.cameraState == null) return
-        setZoom(currentZoom * factor)
-    }
-
-    /**
-     * Sets the zoom ratio directly, clamped to the active lens's supported range.
-     *
-     * Pinch gestures fire many times per second. The value is kept in a plain field and pushed
-     * straight to the controller, so a pinch never recomposes the camera screen; the next
-     * camera state notification carries the authoritative zoom back into the UI state.
-     */
-    fun setZoom(zoom: Float) {
-        val s = _uiState.value.cameraState ?: return
-        val max = s.lens.maxZoom.coerceAtLeast(1f)
-        val next = zoom.coerceIn(1f, max)
-        if (abs(next - currentZoom) < 0.002f) return
-        currentZoom = next
-        controller?.setZoom(next)
-    }
-
-    /**
-     * Cycles Auto → the enabled hardware presets → Auto. Only presets the lens advertises
-     * (and the user enabled in Settings) are offered, in a fixed order so repeated taps are
-     * predictable.
-     */
     fun cycleWhiteBalance() {
-        val state = _uiState.value
-        val s = state.cameraState ?: return
-        val options = wbCycleOptions(s.lens, state)
-        val next = when (val current = s.wb) {
-            is WhiteBalanceMode.Auto -> options.firstOrNull() ?: WhiteBalanceMode.Auto
-            else -> {
+        val enabled = _settingsUi.value.enabledWbPresets
+        val options = _settingsUi.value.supportedWbPresets
+            .filter { it in enabled }
+            .map { WhiteBalanceMode.Preset(it) }
+        val current = _controlsUi.value.wbMode
+        val next = when (current) {
+            WhiteBalanceMode.Auto -> options.firstOrNull() ?: WhiteBalanceMode.Auto
+            is WhiteBalanceMode.Preset -> {
                 val index = options.indexOf(current)
                 when {
                     index == -1 -> options.firstOrNull() ?: WhiteBalanceMode.Auto
@@ -364,328 +604,198 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
                 }
             }
         }
-        if (next == s.wb) return
-        controller?.setWhiteBalance(next)
+        if (next == current) return
         prefs.whiteBalance = next
+        _controlsUi.update { it.copy(wbMode = next) }
+        _settingsUi.update { it.copy(currentWbMode = next) }
+        engine.setWhiteBalance(next)
+        val label = when (next) {
+            WhiteBalanceMode.Auto -> "WB · ${str(R.string.auto)}"
+            is WhiteBalanceMode.Preset -> "WB · ${next.preset.label}"
+        }
+        emitStatus(label)
     }
 
-    /** Enables or disables a hardware preset in the viewfinder WB button cycle. */
+    // ------------------------------------------------------------------ settings intents
+
+    fun setCaptureAspectMode(mode: CaptureAspectMode) {
+        if (_settingsUi.value.aspectMode == mode || _captureUi.value.recording) return
+        prefs.aspectMode = mode
+        _viewfinderUi.update { it.copy(aspectRatio = mode.portraitAspect) }
+        _settingsUi.update { it.copy(aspectMode = mode) }
+        _controlsUi.update {
+            it.copy(
+                steadySpecLabel = buildSpecLabel(
+                    mode = it.captureMode,
+                    aspectMode = mode,
+                    livePhotoMode = _settingsUi.value.livePhotoMode,
+                    flashOn = it.flashOn,
+                    overlays = _settingsUi.value.enabledOverlays,
+                    videoQuality = _settingsUi.value.videoQuality,
+                    videoFps = _settingsUi.value.videoFps
+                )
+            )
+        }
+        _bindConfig.update { it.copy(aspectMode = mode) }
+    }
+
     fun setWbPresetEnabled(preset: WbPreset, enabled: Boolean) {
-        val s = _uiState.value.cameraState ?: return
-        if (!s.lens.awbPresets.contains(preset)) return
-        val current = _uiState.value.enabledWbPresets
+        val current = _settingsUi.value.enabledWbPresets
         val next = if (enabled) current + preset else current - preset
         if (next == current) return
         prefs.enabledWbPresets = next
-        _uiState.update { it.copy(enabledWbPresets = next) }
-        if (!enabled && (s.wb as? WhiteBalanceMode.Preset)?.preset == preset) setWhiteBalanceAuto()
+        val supported = _settingsUi.value.supportedWbPresets
+        val cycleEnabled = supported.any { it in next }
+        val activeWb = _controlsUi.value.wbMode
+        val newWb = if (!enabled && (activeWb as? WhiteBalanceMode.Preset)?.preset == preset) {
+            prefs.whiteBalance = WhiteBalanceMode.Auto
+            engine.setWhiteBalance(WhiteBalanceMode.Auto)
+            WhiteBalanceMode.Auto
+        } else {
+            activeWb
+        }
+        _settingsUi.update { it.copy(enabledWbPresets = next, currentWbMode = newWb) }
+        _controlsUi.update { it.copy(wbMode = newWb, wbCycleEnabled = cycleEnabled) }
     }
 
-    /** Enables or disables a procedural film overlay applied to saved stills. */
     fun setOverlayEnabled(style: OverlayStyle, enabled: Boolean) {
-        val current = _uiState.value.enabledOverlays
+        val current = _settingsUi.value.enabledOverlays
         val next = if (enabled) current + style else current - style
         if (next == current) return
         prefs.enabledOverlays = next
-        _uiState.update { it.copy(enabledOverlays = next) }
-        controller?.setOverlays(next)
+        _settingsUi.update { it.copy(enabledOverlays = next) }
+        _controlsUi.update {
+            it.copy(
+                steadySpecLabel = buildSpecLabel(
+                    mode = it.captureMode,
+                    aspectMode = _settingsUi.value.aspectMode,
+                    livePhotoMode = _settingsUi.value.livePhotoMode,
+                    flashOn = it.flashOn,
+                    overlays = next,
+                    videoQuality = _settingsUi.value.videoQuality,
+                    videoFps = _settingsUi.value.videoFps
+                )
+            )
+        }
     }
 
-    fun setFrontCameraFlipSave(enabled: Boolean) {
+    fun setFrontMirrorSave(enabled: Boolean) {
+        if (_settingsUi.value.frontMirrorSave == enabled) return
         prefs.frontCameraFlipSave = enabled
-        _uiState.update { it.copy(frontCameraFlipSave = enabled) }
-        controller?.setMirrorFrontPhotos(enabled)
-    }
-
-    fun setPhotoVideoExposure(enabled: Boolean) {
-        if (_uiState.value.photoVideoExposure == enabled) return
-        prefs.photoVideoExposure = enabled
-        _uiState.update { it.copy(photoVideoExposure = enabled) }
-        controller?.setVideoStyleExposure(enabled)
-    }
-
-    fun setFlashBehavior(behavior: FlashBehavior) {
-        prefs.flashBehavior = behavior
-        _uiState.update { it.copy(flashBehavior = behavior) }
-        controller?.setLateFlashBehavior(behavior == FlashBehavior.LATE)
-    }
-
-    private fun wbCycleOptions(lens: LensProfile, state: CameraUiState): List<WhiteBalanceMode> =
-        WbPreset.CYCLE_ORDER
-            .filter { lens.awbPresets.contains(it) && it in state.enabledWbPresets }
-            .map { WhiteBalanceMode.Preset(it) }
-
-    /**
-     * Exposure compensation in EV, applied on top of auto exposure. Session-only: the slider
-     * keeps its position while the app stays open and resets with [resetSession].
-     */
-    var exposureCompensation: Float = 0f
-        private set
-
-    fun setExposureCompensation(ev: Float) {
-        exposureCompensation = ev
-        controller?.setExposureCompensation(ev)
-    }
-
-    /**
-     * Shutter intent shared by the on-screen button and the volume keys.
-     *
-     * @return true when the intent was accepted (a shot, countdown or recording transition
-     *   actually started), so the hardware shutter can give feedback only for real actions.
-     */
-    fun onShutter(): Boolean {
-        if (_uiState.value.countdown != null) {
-            cancelCountdown()
-            return true
+        _settingsUi.update { it.copy(frontMirrorSave = enabled) }
+        if (_controlsUi.value.captureMode == CaptureMode.VIDEO ||
+            _settingsUi.value.livePhotoMode == LivePhotoMode.AUTO
+        ) {
+            _bindConfig.update { it.copy(frontMirrorSave = enabled) }
         }
-        if (_uiState.value.videoMode) {
-            if (_uiState.value.recording || _uiState.value.recordingStarting) {
-                controller?.stopRecording()
-            } else {
-                requestRecording()
-            }
-            return true
+    }
+
+    fun setVideoQuality(quality: VideoQualityOption) {
+        if (_captureUi.value.recording || quality !in _settingsUi.value.availableVideoQualities) return
+        prefs.videoQuality = quality
+        _settingsUi.update { it.copy(videoQuality = quality) }
+        _controlsUi.update {
+            it.copy(
+                steadySpecLabel = buildSpecLabel(
+                    mode = it.captureMode,
+                    aspectMode = _settingsUi.value.aspectMode,
+                    livePhotoMode = _settingsUi.value.livePhotoMode,
+                    flashOn = it.flashOn,
+                    overlays = _settingsUi.value.enabledOverlays,
+                    videoQuality = quality,
+                    videoFps = _settingsUi.value.videoFps
+                )
+            )
         }
-        if (_uiState.value.capturing) return false
-        val c = controller ?: return false
-        val seconds = _uiState.value.timer.seconds
-        if (seconds == 0) c.capture() else startCountdown(seconds)
-        return true
-    }
-
-    /**
-     * Audio is requested lazily, on the first recording. Declining it is not fatal: the clip is
-     * recorded silently and the user is told once.
-     */
-    private fun requestRecording() {
-        val state = _uiState.value
-        if (state.recording || state.capturing) return
-        val config = state.videoConfig ?: run {
-            emitMessage(message(R.string.video_unavailable))
-            return
+        if (_controlsUi.value.captureMode == CaptureMode.VIDEO) {
+            _bindConfig.update { it.copy(videoQuality = quality) }
         }
-        if (!hasAudioPermission() && !audioPermissionAsked) {
-            audioPermissionAsked = true
-            pendingRecordConfig = config
-            _signals.tryEmit(CameraSignal.RequestAudioPermission)
-            return
+    }
+
+    fun setVideoFps(fps: Int) {
+        if (_captureUi.value.recording || fps !in _settingsUi.value.availableVideoFps) return
+        prefs.videoFps = fps
+        _settingsUi.update { it.copy(videoFps = fps) }
+        _controlsUi.update {
+            it.copy(
+                steadySpecLabel = buildSpecLabel(
+                    mode = it.captureMode,
+                    aspectMode = _settingsUi.value.aspectMode,
+                    livePhotoMode = _settingsUi.value.livePhotoMode,
+                    flashOn = it.flashOn,
+                    overlays = _settingsUi.value.enabledOverlays,
+                    videoQuality = _settingsUi.value.videoQuality,
+                    videoFps = fps
+                )
+            )
         }
-        beginRecording(config, hasAudioPermission())
+        if (_controlsUi.value.captureMode == CaptureMode.VIDEO) {
+            _bindConfig.update { it.copy(videoFps = fps) }
+        }
     }
 
-    /** Result of the lazy RECORD_AUDIO prompt. */
-    fun onAudioPermissionResult(granted: Boolean) {
-        audioPermissionAsked = true
-        _uiState.update { it.copy(audioGranted = granted) }
-        val config = pendingRecordConfig ?: return
-        pendingRecordConfig = null
-        if (!granted) emitMessage(message(R.string.recording_without_audio))
-        beginRecording(config, granted)
-    }
-
-    private fun beginRecording(config: VideoConfig, withAudio: Boolean) {
-        pendingRecordConfig = null
-        _uiState.update { it.copy(recordingStarting = true) }
-        controller?.startRecording(config, withAudio)
-    }
-
-    fun cancelCountdown() {
-        countdownJob?.cancel()
-        countdownJob = null
-        if (_uiState.value.countdown != null) _uiState.update { it.copy(countdown = null) }
-    }
-
-    fun setExposureAuto() {
-        controller?.setExposure(ExposureMode.Auto)
-    }
-
-    fun setExposureManual() {
-        val c = controller ?: return
-        c.setExposure(c.suggestedManualExposure())
-    }
-
-    fun setExposureValues(iso: Int, shutterNs: Long) {
-        controller?.setExposure(ExposureMode.Manual(iso, shutterNs))
-    }
-
-    fun setFocusAuto() {
-        controller?.setFocus(FocusMode.Auto)
-    }
-
-    fun setFocusManual() {
-        val c = controller ?: return
-        c.setFocus(c.suggestedManualFocus())
-    }
-
-    fun setFocusDiopters(diopters: Float) {
-        controller?.setFocus(FocusMode.Manual(diopters))
-    }
-
-    fun setWhiteBalanceAuto() {
-        prefs.whiteBalance = WhiteBalanceMode.Auto
-        controller?.setWhiteBalance(WhiteBalanceMode.Auto)
-    }
-
-    fun setWhiteBalancePreset(preset: WbPreset) {
-        val mode = WhiteBalanceMode.Preset(preset)
-        prefs.whiteBalance = mode
-        controller?.setWhiteBalance(mode)
-    }
-
-    fun setWhiteBalanceKelvin(kelvin: Int) {
-        val mode = WhiteBalanceMode.Kelvin(kelvin)
-        prefs.whiteBalance = mode
-        controller?.setWhiteBalance(mode)
-    }
-
-    fun suggestedKelvin(): Int = controller?.suggestedKelvin() ?: 5200
-
-    fun dismissError() {
-        _uiState.update { it.copy(cameraError = null) }
-    }
-
-    fun retryCamera() {
-        _uiState.update { it.copy(cameraError = null) }
-        controller?.retry()
-    }
+    // ------------------------------------------------------------------ internals
 
     private fun startCountdown(seconds: Int) {
         countdownJob?.cancel()
         countdownJob = viewModelScope.launch {
             for (remaining in seconds downTo 1) {
-                _uiState.update { it.copy(countdown = remaining) }
+                _viewfinderUi.update { it.copy(countdown = remaining) }
                 delay(1_000)
             }
-            _uiState.update { it.copy(countdown = null) }
-            controller?.capture()
+            _viewfinderUi.update { it.copy(countdown = null) }
+            firePhotoCapture()
         }
     }
 
-    private fun emitMessage(text: String) {
-        _signals.tryEmit(CameraSignal.Message(text))
+    private fun cancelCountdown() {
+        countdownJob?.cancel()
+        countdownJob = null
+        if (_viewfinderUi.value.countdown != null) {
+            _viewfinderUi.update { it.copy(countdown = null) }
+        }
     }
 
-    private fun message(@StringRes id: Int, vararg args: Any): String =
+    private fun syncBusyFlag() {
+        val busy = _captureUi.value.capturing || _captureUi.value.recording
+        _controlsUi.update { it.copy(busy = busy) }
+        _settingsUi.update { it.copy(recordingBusy = _captureUi.value.recording) }
+    }
+
+    private fun buildSpecLabel(
+        mode: CaptureMode,
+        aspectMode: CaptureAspectMode,
+        livePhotoMode: LivePhotoMode,
+        flashOn: Boolean,
+        overlays: Set<OverlayStyle>,
+        videoQuality: VideoQualityOption,
+        videoFps: Int
+    ): String = if (mode == CaptureMode.VIDEO) {
+        "${videoQuality.label} · $videoFps fps"
+    } else {
+        val ratio = when (aspectMode) {
+            CaptureAspectMode.PORTRAIT_9_16 -> "9:16"
+            CaptureAspectMode.ORIGINAL -> "4:3"
+        }
+        if (overlays.isEmpty()) "JPG · $ratio" else "JPG · $ratio · Film"
+    }
+
+    private fun emitStatus(text: String) {
+        _signals.tryEmit(CameraSignal.StatusPill(text))
+    }
+
+    private fun str(@StringRes id: Int, vararg args: Any): String =
         getApplication<Application>().getString(id, *args)
 
-    // ------------------------------------------------------------------ controller callbacks
+    private fun hasCameraPermission(): Boolean = getApplication<Application>()
+        .checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
-    override fun onCatalog(catalog: LensCatalog, facing: Facing) {
-        _uiState.update { it.copy(catalog = catalog) }
-    }
-
-    override fun onStateChanged(
-        state: CameraState,
-        plan: AspectPlan?,
-        strategy: LensMode
-    ) {
-        if (restoredWbCameraId != state.lens.id) {
-            restoredWbCameraId = state.lens.id
-            controller?.setWhiteBalance(prefs.whiteBalance)
-        }
-        // A lens change (or a fallback) can land on a camera that cannot record; leave video mode
-        // instead of showing a record button that can never work.
-        currentZoom = state.zoom
-        lastFacing = state.lens.facing
-        if (_uiState.value.videoMode &&
-            VideoMath.availableQualities(
-                state.lens.videoSizes,
-                AspectMath.videoOutputAspect(state.lens, _uiState.value.aspectMode)
-            ).isEmpty()
-        ) {
-            prefs.captureMode = CaptureMode.PHOTO
-            _uiState.update { it.copy(captureMode = CaptureMode.PHOTO) }
-            controller?.setVideoMode(false)
-            emitMessage(message(R.string.video_unavailable))
-        }
-        _uiState.update {
-            it.copy(ready = true, cameraState = state, plan = plan, zoom = state.zoom)
-        }
-    }
-
-    override fun onPreviewReady(facing: Facing) {
-        if (resumed) _previewFacing.value = facing
-    }
-
-    override fun onCaptureStarted(exposureNs: Long?) {
-        _uiState.update { it.copy(capturing = true) }
-        _signals.tryEmit(CameraSignal.CaptureFlash)
-    }
-
-    override fun onCaptureFinished(uri: Uri?, error: String?) {
-        _uiState.update { it.copy(capturing = false) }
-        if (uri != null) {
-            onPhotoSaved(uri, null)
-        } else if (error != null && error != "Capture cancelled") {
-            emitMessage(error)
-        }
-    }
-
-    override fun onPhotoPreview(thumbnail: Bitmap) {
-        _uiState.update { it.copy(photoPreview = thumbnail, photoPreviewBase = it.lastPhoto) }
-    }
-
-    override fun onPhotoSaved(uri: Uri?, error: String?) {
-        if (uri == null) _uiState.update { it.copy(photoPreview = null, photoPreviewBase = null) }
-        if (uri != null) {
-            prefs.lastPhoto = uri
-            prefs.lastMediaIsVideo = false
-            _uiState.update { it.copy(lastPhoto = uri, lastMediaIsVideo = false) }
-            emitMessage(message(R.string.saved_to_dcim))
-        } else if (error != null) {
-            emitMessage(error)
-        }
-    }
-
-    override fun onRecordingStarted(config: VideoConfig, withAudio: Boolean) {
-        prefs.videoQuality = config.quality
-        prefs.videoFps = config.fps
-        controller?.setVideoFpsPreference(config.fps)
-        _uiState.update {
-            it.copy(
-                recording = true,
-                recordingStarting = false,
-                videoQuality = config.quality,
-                videoFps = config.fps
-            )
-        }
-        if (!withAudio) emitMessage(message(R.string.recording_without_audio))
-    }
-
-    override fun onRecordingFinished(uri: Uri?, error: String?) {
-        _uiState.update { it.copy(recording = false, recordingStarting = false) }
-        if (uri != null) {
-            prefs.lastPhoto = uri
-            prefs.lastMediaIsVideo = true
-            _uiState.update {
-                it.copy(lastPhoto = uri, lastMediaIsVideo = true, photoPreview = null, photoPreviewBase = null)
-            }
-            emitMessage(message(R.string.video_saved))
-        } else if (error != null) {
-            emitMessage(error)
-        }
-    }
-
-    override fun onCameraError(message: String) {
-        if (message.startsWith("Camera is not ready")) {
-            emitMessage(message)
-        } else {
-            _uiState.update { it.copy(cameraError = message) }
-        }
-    }
-
-    override fun onLensRemoved(removed: LensProfile, replacement: LensProfile?) {
-        emitMessage(message(R.string.lens_unavailable, removed.label))
-    }
-
-    override fun onVerification(issues: List<String>, summary: String) {
-        // Verification is logged by CameraController; it is diagnostic-only in the lean UI.
-    }
+    private fun hasAudioPermission(): Boolean = getApplication<Application>()
+        .checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     override fun onCleared() {
         countdownJob?.cancel()
-        controller?.shutdown()
-        controller = null
+        engine.shutdown()
         super.onCleared()
     }
 }

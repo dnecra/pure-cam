@@ -1,26 +1,29 @@
+@file:OptIn(ExperimentalMaterial3ExpressiveApi::class)
+
 package com.necra.purecam.ui.theme
 
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Typography
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 
 /**
- * Material You theme. A camera surface should stay dark, so the wallpaper-derived
- * [dynamicDarkColorScheme] (Android 12+) supplies the full tonal palette: accents, containers
- * and surfaces all follow the device's system colours.
+ * Native Material 3 Expressive camera theme.
+ *
+ * Uses wallpaper-derived [dynamicDarkColorScheme] (Android 14+) and [MotionScheme.expressive]
+ * so every spring, bottom sheet, toggle, and pill moves with the exact physics of Android 16
+ * and Pixel system apps.
  */
 @Composable
 fun PureCamTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
-    // Resolving the palette is a resource lookup; keep the instance stable so it never
-    // invalidates every MaterialTheme consumer on recomposition.
     val colorScheme = remember(context) { dynamicDarkColorScheme(context) }
-    MaterialTheme(
+    MaterialExpressiveTheme(
         colorScheme = colorScheme,
-        typography = Typography(),
+        motionScheme = MotionScheme.expressive(),
         content = content
     )
 }
