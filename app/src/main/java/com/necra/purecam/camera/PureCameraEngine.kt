@@ -111,6 +111,9 @@ class PureCameraEngine(
     private val captureExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "purecam-capture")
     }
+    private val livePostExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "purecam-live-post")
+    }
     private val photoSaver = PhotoSaver(
         context = context,
         onSaved = { uri, _ -> onPhotoSaved(uri, null) },
@@ -595,7 +598,9 @@ class PureCameraEngine(
     ) {
         val token = liveSessionSeq.incrementAndGet()
         val captureTs = System.currentTimeMillis()
+        val overlaySeed = System.nanoTime()
         val tempFile = File(context.cacheDir, "motion_${captureTs}.mp4")
+        val overlaidTempFile = File(context.cacheDir, "motion_ov_${captureTs}.mp4")
 
         val lock = Any()
         var savedUri: Uri? = null
@@ -652,6 +657,7 @@ class PureCameraEngine(
                 }
                 stopLiveRecordingQuietly()
                 runCatching { tempFile.delete() }
+                runCatching { overlaidTempFile.delete() }
             }
         }
         activeLiveStopRunnable = stopRunnable
@@ -681,20 +687,38 @@ class PureCameraEngine(
                                 tempFile.exists() &&
                                 tempFile.length() > 4_096L
                             if (hasClip) {
-                                captureExecutor.execute {
+                                livePostExecutor.execute {
                                     val clipBytes = try {
                                         if (liveSessionSeq.get() == token &&
                                             MotionDetector.hasSignificantMotion(tempFile)
                                         ) {
-                                            tempFile.readBytes()
+                                            val sourceFile = if (overlays.isNotEmpty() &&
+                                                liveSessionSeq.get() == token &&
+                                                MotionClipOverlay.apply(
+                                                    inputFile = tempFile,
+                                                    outputFile = overlaidTempFile,
+                                                    styles = overlays,
+                                                    seed = overlaySeed
+                                                )
+                                            ) {
+                                                overlaidTempFile
+                                            } else {
+                                                tempFile
+                                            }
+                                            if (liveSessionSeq.get() == token) {
+                                                sourceFile.readBytes()
+                                            } else {
+                                                null
+                                            }
                                         } else {
                                             null
                                         }
                                     } catch (t: Throwable) {
-                                        Log.w(tag, "Live Photo clip analysis failed", t)
+                                        Log.w(tag, "Live Photo clip processing failed", t)
                                         null
                                     } finally {
                                         runCatching { tempFile.delete() }
+                                        runCatching { overlaidTempFile.delete() }
                                     }
                                     synchronized(lock) {
                                         mp4Bytes = clipBytes
@@ -704,6 +728,7 @@ class PureCameraEngine(
                                 }
                             } else {
                                 runCatching { tempFile.delete() }
+                                runCatching { overlaidTempFile.delete() }
                                 synchronized(lock) {
                                     mp4Bytes = null
                                     clipFinished = true
@@ -721,6 +746,7 @@ class PureCameraEngine(
             activeLiveStopRunnable = null
             activeLiveWatchdogRunnable = null
             runCatching { tempFile.delete() }
+            runCatching { overlaidTempFile.delete() }
             synchronized(lock) {
                 clipFinished = true
                 mp4Bytes = null
@@ -757,6 +783,7 @@ class PureCameraEngine(
                             height = height,
                             timestamp = captureTs,
                             overlays = overlays,
+                            overlaySeed = overlaySeed,
                             mirrorHorizontal = mirrorHorizontal,
                             onPrepared = { uri, oriented, _ ->
                                 synchronized(lock) {
@@ -774,6 +801,7 @@ class PureCameraEngine(
                         runCatching { image.close() }
                         stopLiveRecordingQuietly()
                         runCatching { tempFile.delete() }
+                        runCatching { overlaidTempFile.delete() }
                         Log.e(tag, "Failed reading captured JPEG", t)
                         mainExecutor.execute { onFinished("Could not read captured photo") }
                     }
@@ -782,6 +810,7 @@ class PureCameraEngine(
                 override fun onError(exception: ImageCaptureException) {
                     stopLiveRecordingQuietly()
                     runCatching { tempFile.delete() }
+                    runCatching { overlaidTempFile.delete() }
                     Log.e(tag, "Live Photo ImageCapture failed: ${exception.imageCaptureError}", exception)
                     mainExecutor.execute { onFinished(exception.message ?: "Capture failed") }
                 }
@@ -881,6 +910,7 @@ class PureCameraEngine(
         runCatching { cameraProvider?.unbindAll() }
         _surfaceRequest.value = null
         captureExecutor.shutdown()
+        livePostExecutor.shutdown()
         photoSaver.shutdown()
     }
 

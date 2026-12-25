@@ -12,7 +12,9 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.media.ExifInterface
 import android.util.Log
+import com.necra.purecam.core.JpegExif
 import com.necra.purecam.core.OverlayStyle
+import com.necra.purecam.core.OverlayTransformMath
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlin.math.hypot
@@ -21,20 +23,42 @@ import kotlin.math.min
 import kotlin.random.Random
 
 /**
- * Draws procedural film effects onto a camera JPEG.
+ * Pre-rendered display-upright overlay layers for GPU compositing onto Live Photo MP4 frames.
+ * Each non-null bitmap uses the exact same per-shot seed and blend semantics as the still JPEG.
+ */
+internal data class OverlayLayers(
+    val multiplyBitmap: Bitmap?,
+    val screenBitmap: Bitmap?,
+    val dustBitmap: Bitmap?,
+    val hasGrain: Boolean
+) {
+    fun recycle() {
+        multiplyBitmap?.recycle()
+        screenBitmap?.recycle()
+        dustBitmap?.recycle()
+    }
+}
+
+/**
+ * Draws procedural film effects onto a camera JPEG and renders matching GPU overlay layers
+ * for Live Photo motion clips.
  *
- * Everything is generated from a per-shot random seed, so the dust pattern, burn marks and
- * light leaks are different on every photo. Overlays never touch the Camera2 pipeline: the
- * capture stays pure, and the effect is composited onto the original JPEG before it is written
- * to MediaStore.
+ * Everything is generated from per-layer seeds derived from a single per-shot seed, so the dust
+ * pattern, burn marks, and light leaks match seamlessly between the still cover frame and the
+ * Live Photo video clip.
  */
 object FilmOverlays {
 
     private const val TAG = "PureCam/Overlay"
+    private const val SEED_BURN_SALT = 0x4255524E_494EL
+    private const val SEED_LEAK_SALT = 0x4C45414B_5345L
+    private const val SEED_DUST_SALT = 0x44555354_5350L
+    private const val SEED_GRAIN_SALT = 0x47524149_4E52L
 
     /**
-     * Re-encodes the JPEG whenever at least one overlay is active. The original EXIF
-     * orientation is carried over so the gallery still displays the photo upright.
+     * Re-encodes the JPEG whenever at least one overlay is active. Overlays are drawn in
+     * display-upright space aligned to [targetOrientation] (or the JPEG's existing EXIF
+     * orientation when omitted), so the cover frame matches Live Photo playback corner-for-corner.
      *
      * Any failure falls back to the untouched JPEG: a saved photo is never lost because of an
      * overlay.
@@ -42,7 +66,8 @@ object FilmOverlays {
     fun apply(
         jpeg: ByteArray,
         styles: Set<OverlayStyle>,
-        seed: Long = System.nanoTime()
+        seed: Long = System.nanoTime(),
+        targetOrientation: Int? = null
     ): ByteArray {
         if (styles.isEmpty() || jpeg.size < 4) return jpeg
         val decoded = try {
@@ -67,15 +92,28 @@ object FilmOverlays {
         } ?: return jpeg
 
         return try {
-            val rng = Random(seed)
-            val orientation = readOrientation(jpeg)
+            val orientation = targetOrientation ?: readOrientation(jpeg)
             val canvas = Canvas(bitmap)
-            val width = bitmap.width.toFloat()
-            val height = bitmap.height.toFloat()
+            val rawW = bitmap.width.toFloat()
+            val rawH = bitmap.height.toFloat()
+            val swaps = OverlayTransformMath.swapsAxes(orientation)
+            val dispW = if (swaps) rawH else rawW
+            val dispH = if (swaps) rawW else rawH
 
-            if (OverlayStyle.BURN_IN in styles) drawBurnIn(canvas, width, height, rng)
-            if (OverlayStyle.LIGHT_LEAK in styles) drawLightLeak(canvas, width, height, rng)
-            if (OverlayStyle.DUST in styles) drawDustAndNoise(canvas, width, height, rng)
+            canvas.save()
+            applyExifInverseTransform(canvas, rawW, rawH, orientation)
+
+            if (OverlayStyle.BURN_IN in styles) {
+                drawBurnIn(canvas, dispW, dispH, Random(seed xor SEED_BURN_SALT))
+            }
+            if (OverlayStyle.LIGHT_LEAK in styles) {
+                drawLightLeak(canvas, dispW, dispH, Random(seed xor SEED_LEAK_SALT))
+            }
+            if (OverlayStyle.DUST in styles) {
+                drawGrain(canvas, dispW, dispH, Random(seed xor SEED_GRAIN_SALT))
+                drawDustMarks(canvas, dispW, dispH, Random(seed xor SEED_DUST_SALT))
+            }
+            canvas.restore()
 
             val output = ByteArrayOutputStream(jpeg.size / 2)
             bitmap.compress(Bitmap.CompressFormat.JPEG, 96, output)
@@ -88,11 +126,110 @@ object FilmOverlays {
         }
     }
 
+    /**
+     * Renders separate display-upright multiply, screen, and dust bitmaps using the exact same
+     * per-layer seeds as [apply] so GPU shaders can composite them identically onto every frame
+     * of a Live Photo MP4 clip.
+     */
+    internal fun renderOverlayLayers(
+        width: Int,
+        height: Int,
+        styles: Set<OverlayStyle>,
+        seed: Long
+    ): OverlayLayers {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val hasBurn = OverlayStyle.BURN_IN in styles
+        val hasLeak = OverlayStyle.LIGHT_LEAK in styles
+        val hasDust = OverlayStyle.DUST in styles
+
+        val multiplyBitmap = if (hasBurn) {
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
+                bmp.eraseColor(Color.WHITE)
+                drawBurnInVignette(Canvas(bmp), w, h, BlendMode.SRC_OVER)
+            }
+        } else {
+            null
+        }
+
+        val screenBitmap = if (hasBurn || hasLeak) {
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
+                bmp.eraseColor(Color.BLACK)
+                val canvas = Canvas(bmp)
+                if (hasBurn) {
+                    drawBurnInEmber(canvas, w, h, Random(seed xor SEED_BURN_SALT))
+                }
+                if (hasLeak) {
+                    drawLightLeak(canvas, w, h, Random(seed xor SEED_LEAK_SALT))
+                }
+            }
+        } else {
+            null
+        }
+
+        val dustBitmap = if (hasDust) {
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
+                drawDustMarks(Canvas(bmp), w, h, Random(seed xor SEED_DUST_SALT))
+            }
+        } else {
+            null
+        }
+
+        return OverlayLayers(
+            multiplyBitmap = multiplyBitmap,
+            screenBitmap = screenBitmap,
+            dustBitmap = dustBitmap,
+            hasGrain = hasDust
+        )
+    }
+
+    /**
+     * Applies the inverse of [orientation] so drawing in display-upright coordinates `(0..dispW,
+     * 0..dispH)` lands in the right raw bitmap pixels once galleries apply the EXIF tag.
+     */
+    private fun applyExifInverseTransform(
+        canvas: Canvas,
+        rawW: Float,
+        rawH: Float,
+        orientation: Int
+    ) {
+        when (orientation) {
+            JpegExif.FLIP_HORIZONTAL -> {
+                canvas.translate(rawW, 0f)
+                canvas.scale(-1f, 1f)
+            }
+            JpegExif.ROTATE_180 -> {
+                canvas.translate(rawW, rawH)
+                canvas.rotate(180f)
+            }
+            JpegExif.FLIP_VERTICAL -> {
+                canvas.translate(0f, rawH)
+                canvas.scale(1f, -1f)
+            }
+            JpegExif.TRANSPOSE -> {
+                canvas.scale(-1f, 1f)
+                canvas.rotate(90f)
+            }
+            JpegExif.ROTATE_90 -> {
+                canvas.translate(0f, rawH)
+                canvas.rotate(-90f)
+            }
+            JpegExif.TRANSVERSE -> {
+                canvas.translate(rawW, rawH)
+                canvas.scale(-1f, 1f)
+                canvas.rotate(-90f)
+            }
+            JpegExif.ROTATE_270 -> {
+                canvas.translate(rawW, 0f)
+                canvas.rotate(90f)
+            }
+            else -> Unit
+        }
+    }
+
     // ------------------------------------------------------------------ grain + dust
 
-    private fun drawDustAndNoise(canvas: Canvas, width: Float, height: Float, rng: Random) {
-        drawGrain(canvas, width, height, rng)
-
+    private fun drawDustMarks(canvas: Canvas, width: Float, height: Float, rng: Random) {
         val minDim = min(width, height)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -176,8 +313,16 @@ object FilmOverlays {
     // ------------------------------------------------------------------ burn-in
 
     private fun drawBurnIn(canvas: Canvas, width: Float, height: Float, rng: Random) {
-        val minDim = min(width, height)
+        drawBurnInVignette(canvas, width, height, BlendMode.MULTIPLY)
+        drawBurnInEmber(canvas, width, height, rng)
+    }
 
+    private fun drawBurnInVignette(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        mode: BlendMode
+    ) {
         // Warm vignette: transparent in the centre, charred brown towards the corners.
         val vignette = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
@@ -192,10 +337,13 @@ object FilmOverlays {
                 floatArrayOf(0f, 0.52f, 1f),
                 Shader.TileMode.CLAMP
             )
-            blendMode = BlendMode.MULTIPLY
+            blendMode = mode
         }
         canvas.drawRect(0f, 0f, width, height, vignette)
+    }
 
+    private fun drawBurnInEmber(canvas: Canvas, width: Float, height: Float, rng: Random) {
+        val minDim = min(width, height)
         // A faint ember rim on one corner keeps the burn from looking like a plain vignette.
         val cornerX = if (rng.nextBoolean()) 0f else width
         val cornerY = if (rng.nextBoolean()) 0f else height

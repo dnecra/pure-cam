@@ -15,8 +15,8 @@ android {
         applicationId = "com.necra.purecam"
         minSdk = 34
         targetSdk = 37
-        versionCode = 6
-        versionName = "3.4"
+        versionCode = 7
+        versionName = "3.5"
     }
 
     buildTypes {

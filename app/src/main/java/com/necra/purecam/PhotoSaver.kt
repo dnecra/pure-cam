@@ -38,6 +38,7 @@ class PhotoSaver(
         height: Int,
         timestamp: Long = System.currentTimeMillis(),
         overlays: Set<OverlayStyle> = emptySet(),
+        overlaySeed: Long = System.nanoTime(),
         mirrorHorizontal: Boolean = false,
         motionMp4: ByteArray? = null,
         onPrepared: ((Uri, ByteArray, Long) -> Unit)? = null
@@ -46,11 +47,23 @@ class PhotoSaver(
         executor.execute {
             var uri: Uri? = null
             try {
-                val afterOverlays = FilmOverlays.apply(jpeg, overlays)
-                val oriented = if (mirrorHorizontal) {
-                    mirrorJpeg(afterOverlays) ?: afterOverlays
+                val oriented = if (overlays.isNotEmpty()) {
+                    val rawOrientation = JpegExif.readOrientation(jpeg)
+                    val targetOrientation = if (mirrorHorizontal) {
+                        JpegExif.mirroredOrientation(rawOrientation)
+                    } else {
+                        rawOrientation
+                    }
+                    FilmOverlays.apply(
+                        jpeg = jpeg,
+                        styles = overlays,
+                        seed = overlaySeed,
+                        targetOrientation = targetOrientation
+                    )
+                } else if (mirrorHorizontal) {
+                    mirrorJpeg(jpeg) ?: jpeg
                 } else {
-                    afterOverlays
+                    jpeg
                 }
 
                 val isMotionPhoto = motionMp4 != null && motionMp4.isNotEmpty()
