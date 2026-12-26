@@ -7,15 +7,14 @@ import com.necra.purecam.core.MotionMath
 import java.io.File
 
 /**
- * Samples coarse 32×18 block-averaged grayscale frames from a recorded motion clip (skipping
- * the first 25% where shutter-tap hand wobble happens) to decide whether the scene had genuine
- * subject movement.
+ * Samples coarse 24×14 block-averaged grayscale frames from the core post-shutter window
+ * (skipping initial tap wobble and late phone-lowering) and evaluates extreme movement only.
  */
 object MotionDetector {
 
     private const val TAG = "PureCam/Motion"
-    private const val SAMPLE_WIDTH = 32
-    private const val SAMPLE_HEIGHT = 18
+    private const val SAMPLE_WIDTH = 24
+    private const val SAMPLE_HEIGHT = 14
 
     fun hasSignificantMotion(mp4File: File): Boolean {
         if (!mp4File.exists() || mp4File.length() < 4_096L) return false
@@ -27,8 +26,8 @@ object MotionDetector {
                 ?.toLongOrNull() ?: 0L
             if (durationMs < 400L) return false
 
-            // Skip the initial 25% to ignore physical shutter-tap wobble.
-            val sampleFractions = floatArrayOf(0.25f, 0.48f, 0.72f, 0.94f)
+            // Sample the core post-shutter window: skip tap wobble (<20%) and late phone-lowering (>82%).
+            val sampleFractions = floatArrayOf(0.20f, 0.42f, 0.64f, 0.82f)
             val pixels = IntArray(SAMPLE_WIDTH * SAMPLE_HEIGHT)
             for (fraction in sampleFractions) {
                 val timeUs = (durationMs * fraction * 1000f).toLong()
@@ -62,7 +61,7 @@ object MotionDetector {
                 }
             }
 
-            val score = MotionMath.analyze(frames)
+            val score = MotionMath.analyze(frames, SAMPLE_WIDTH, SAMPLE_HEIGHT)
             Log.i(
                 TAG,
                 "motion check frames=${frames.size} changed=${"%.1f".format(score.maxChangedFraction * 100f)}% " +
