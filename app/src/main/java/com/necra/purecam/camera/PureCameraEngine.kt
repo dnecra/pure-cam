@@ -99,7 +99,7 @@ class PureCameraEngine(
     private val context: Context,
     private val onPhotoPreview: (Bitmap) -> Unit,
     private val onPhotoSaved: (Uri?, String?) -> Unit,
-    private val onLivePhotoSaved: () -> Unit,
+    private val onLivePhotoSaved: (oldUri: Uri, newUri: Uri) -> Unit,
     private val onRecordingStarted: (withAudio: Boolean) -> Unit,
     private val onRecordingDuration: (Long) -> Unit,
     private val onRecordingFinished: (Uri?, String?) -> Unit
@@ -604,6 +604,8 @@ class PureCameraEngine(
 
         val lock = Any()
         var savedUri: Uri? = null
+        var savedWidth = 0
+        var savedHeight = 0
         var preparedJpeg: ByteArray? = null
         var mp4Bytes: ByteArray? = null
         var clipFinished = false
@@ -611,6 +613,8 @@ class PureCameraEngine(
 
         fun tryUpgrade() {
             val targetUri: Uri
+            val w: Int
+            val h: Int
             val jpegToMux: ByteArray
             val clipToMux: ByteArray
             synchronized(lock) {
@@ -629,17 +633,21 @@ class PureCameraEngine(
                 val m = mp4Bytes ?: return
                 if (!upgraded.compareAndSet(false, true)) return
                 targetUri = u
+                w = savedWidth
+                h = savedHeight
                 jpegToMux = j
                 clipToMux = m
                 preparedJpeg = null
                 mp4Bytes = null
             }
             photoSaver.upgradeToMotionPhoto(
-                uri = targetUri,
+                originalUri = targetUri,
                 orientedJpeg = jpegToMux,
+                width = w,
+                height = h,
                 motionMp4 = clipToMux,
                 timestamp = captureTs,
-                onUpgraded = onLivePhotoSaved
+                onUpgraded = { newUri -> onLivePhotoSaved(targetUri, newUri) }
             )
         }
 
@@ -789,6 +797,8 @@ class PureCameraEngine(
                                 synchronized(lock) {
                                     if (!clipFinished || mp4Bytes != null) {
                                         savedUri = uri
+                                        savedWidth = width
+                                        savedHeight = height
                                         preparedJpeg = oriented
                                     }
                                 }

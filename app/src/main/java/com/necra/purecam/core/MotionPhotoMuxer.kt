@@ -8,10 +8,13 @@ import java.nio.charset.StandardCharsets
  *
  * Injects a standards-compliant XMP APP1 segment (supporting both Android Motion Photo 1.0
  * `Camera:MotionPhoto` + `Container:Directory` and legacy `GCamera:MicroVideo` attributes for
- * maximum gallery compatibility) into a JPEG and tightly appends the MP4 clip bytes at the end.
+ * maximum gallery compatibility) right after EXIF, replacing any pre-existing XMP APP1 block so
+ * hardware-encoded JPEGs never contain conflicting duplicate XMP segments, and tightly appends the
+ * MP4 clip bytes at EOF.
  */
 object MotionPhotoMuxer {
 
+    private val EXIF_HEADER = "Exif\u0000\u0000".toByteArray(StandardCharsets.US_ASCII)
     private val XMP_NAMESPACE_HEADER = "http://ns.adobe.com/xap/1.0/\u0000"
         .toByteArray(StandardCharsets.US_ASCII)
 
@@ -35,12 +38,13 @@ object MotionPhotoMuxer {
         val segmentLengthField = segmentPayloadLen + 2
         if (segmentLengthField > 0xFFFF) return jpegBytes
 
-        // Find insertion point right after SOI (and after an initial EXIF APP1 segment if present)
-        // so EXIF orientation metadata remains the very first APP1 segment.
-        val insertOffset = findInsertOffset(jpegBytes)
+        // Strip any pre-existing standard XMP APP1 segment so Google Photos' XMP parser always
+        // reads our MotionPhoto XMP as the single primary XMP block.
+        val cleaned = stripExistingXmpSegments(jpegBytes)
+        val insertOffset = findInsertOffsetAfterExif(cleaned)
 
-        val out = ByteArrayOutputStream(jpegBytes.size + segmentLengthField + 2 + mp4Bytes.size)
-        out.write(jpegBytes, 0, insertOffset)
+        val out = ByteArrayOutputStream(cleaned.size + segmentLengthField + 2 + mp4Bytes.size)
+        out.write(cleaned, 0, insertOffset)
         // APP1 marker + big-endian length + XMP header + XML payload
         out.write(0xFF)
         out.write(0xE1)
@@ -49,7 +53,7 @@ object MotionPhotoMuxer {
         out.write(XMP_NAMESPACE_HEADER)
         out.write(xmpBytes)
         // Remaining JPEG data through EOI (FF D9)
-        out.write(jpegBytes, insertOffset, jpegBytes.size - insertOffset)
+        out.write(cleaned, insertOffset, cleaned.size - insertOffset)
         // Tightly packed MP4 clip at the end of the container
         out.write(mp4Bytes)
         return out.toByteArray()
@@ -81,17 +85,62 @@ object MotionPhotoMuxer {
             """</rdf:Seq></Container:Directory>""" +
             """</rdf:Description></rdf:RDF></x:xmpmeta>"""
 
-    private fun findInsertOffset(jpeg: ByteArray): Int {
+    private fun stripExistingXmpSegments(jpeg: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(jpeg.size)
+        out.write(jpeg, 0, 2) // SOI
         var pos = 2
-        // Skip APP0 (JFIF) or APP1 (EXIF) if immediately after SOI so standard readers see EXIF first.
+        var strippedAny = false
         while (pos + 4 <= jpeg.size) {
             if ((jpeg[pos].toInt() and 0xFF) != 0xFF) break
             val marker = jpeg[pos + 1].toInt() and 0xFF
-            if (marker != 0xE0 && marker != 0xE1) break
+            // Start of scan or EOI: copy remaining bytes verbatim.
+            if (marker == 0xDA || marker == 0xD9) break
+            if (marker == 0x01 || marker in 0xD0..0xD8) {
+                out.write(jpeg, pos, 2)
+                pos += 2
+                continue
+            }
+            val len = ((jpeg[pos + 2].toInt() and 0xFF) shl 8) or (jpeg[pos + 3].toInt() and 0xFF)
+            val segTotal = 2 + len
+            if (len < 2 || pos + segTotal > jpeg.size) break
+
+            val isXmpApp1 = marker == 0xE1 &&
+                startsWithAt(jpeg, pos + 4, XMP_NAMESPACE_HEADER)
+            if (isXmpApp1) {
+                strippedAny = true
+            } else {
+                out.write(jpeg, pos, segTotal)
+            }
+            pos += segTotal
+        }
+        if (!strippedAny) return jpeg
+        if (pos < jpeg.size) {
+            out.write(jpeg, pos, jpeg.size - pos)
+        }
+        return out.toByteArray()
+    }
+
+    private fun findInsertOffsetAfterExif(jpeg: ByteArray): Int {
+        var pos = 2
+        // Skip APP0 (JFIF) and EXIF APP1 so EXIF orientation metadata remains first.
+        while (pos + 4 <= jpeg.size) {
+            if ((jpeg[pos].toInt() and 0xFF) != 0xFF) break
+            val marker = jpeg[pos + 1].toInt() and 0xFF
             val len = ((jpeg[pos + 2].toInt() and 0xFF) shl 8) or (jpeg[pos + 3].toInt() and 0xFF)
             if (len < 2 || pos + 2 + len > jpeg.size) break
+            val keepBeforeXmp = marker == 0xE0 ||
+                (marker == 0xE1 && startsWithAt(jpeg, pos + 4, EXIF_HEADER))
+            if (!keepBeforeXmp) break
             pos += 2 + len
         }
         return pos
+    }
+
+    private fun startsWithAt(data: ByteArray, offset: Int, prefix: ByteArray): Boolean {
+        if (offset + prefix.size > data.size) return false
+        for (i in prefix.indices) {
+            if (data[offset + i] != prefix[i]) return false
+        }
+        return true
     }
 }

@@ -61,7 +61,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 emitStatus(error)
             }
         },
-        onLivePhotoSaved = {
+        onLivePhotoSaved = { oldUri, newUri ->
+            if (prefs.lastPhoto == oldUri) {
+                prefs.lastPhoto = newUri
+            }
+            _captureUi.update { state ->
+                if (state.lastMediaUri == oldUri) {
+                    state.copy(lastMediaUri = newUri)
+                } else {
+                    state
+                }
+            }
             emitStatus(str(R.string.live_photo_saved))
         },
         onRecordingStarted = { withAudio ->

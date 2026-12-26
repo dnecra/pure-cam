@@ -40,4 +40,31 @@ class MotionPhotoMuxerTest {
         assertTrue(text.contains("Item:Length=\"${mp4.size}\""))
         assertTrue(text.contains("GCamera:MicroVideoOffset=\"${mp4.size}\""))
     }
+
+    @Test
+    fun muxReplacesPreExistingXmpApp1Segment() {
+        val xmpHeader = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(StandardCharsets.US_ASCII)
+        val oldXml = "<x:xmpmeta>OLD_HARDWARE_XMP</x:xmpmeta>".toByteArray(StandardCharsets.UTF_8)
+        val oldSegLen = xmpHeader.size + oldXml.size + 2
+        val jpegWithOldXmp = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(),
+            0xFF.toByte(), 0xE1.toByte(),
+            ((oldSegLen shr 8) and 0xFF).toByte(), (oldSegLen and 0xFF).toByte()
+        ) + xmpHeader + oldXml + byteArrayOf(
+            0xFF.toByte(), 0xDA.toByte(), 0x00, 0x04, 0x01, 0x02,
+            0xFF.toByte(), 0xD9.toByte()
+        )
+        val mp4 = "ftypmp42_motion_clip_bytes".toByteArray(StandardCharsets.US_ASCII)
+
+        val muxed = MotionPhotoMuxer.mux(jpegWithOldXmp, mp4)
+        val text = String(muxed, StandardCharsets.ISO_8859_1)
+
+        assertTrue("New MotionPhoto XMP must be present", text.contains("Camera:MotionPhoto=\"1\""))
+        assertTrue("Pre-existing XMP must be stripped", !text.contains("OLD_HARDWARE_XMP"))
+        assertEquals(
+            "Only one XMP APP1 header should exist",
+            1,
+            text.split("http://ns.adobe.com/xap/1.0/").size - 1
+        )
+    }
 }
