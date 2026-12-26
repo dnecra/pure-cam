@@ -16,18 +16,18 @@ object MotionMath {
     /** Global 2D shift radius (in coarse grid blocks) tested to cancel handheld camera pan/tilt. */
     const val MAX_CAMERA_SHIFT = 2
 
-    /** Strong per-block normalized luma delta (0..255) required to mark a block as violently moved. */
-    const val PIXEL_DELTA_THRESHOLD = 48
+    /** Strong per-block normalized luma delta (0..255) required to count a block as moved. */
+    const val PIXEL_DELTA_THRESHOLD = 36
 
     /** Minimum fraction of aligned blocks that must change strongly per active interval. */
-    const val MIN_CHANGED_PIXEL_FRACTION = 0.28f
+    const val MIN_CHANGED_PIXEL_FRACTION = 0.18f
 
     /** Minimum aligned average absolute luma delta required per active interval. */
-    const val MIN_MEAN_ABS_DIFF = 22.0f
+    const val MIN_MEAN_ABS_DIFF = 12.5f
 
-    /** Single-interval explosive burst thresholds for massive sudden action. */
-    const val EXTREME_BURST_CHANGED_FRACTION = 0.45f
-    const val EXTREME_BURST_MEAN_ABS_DIFF = 34.0f
+    /** Single-interval burst thresholds for fast, dramatic subject movement. */
+    const val EXTREME_BURST_CHANGED_FRACTION = 0.32f
+    const val EXTREME_BURST_MEAN_ABS_DIFF = 21.0f
 
     data class MotionScore(
         val maxChangedFraction: Float,
